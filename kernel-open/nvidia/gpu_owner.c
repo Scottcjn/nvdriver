@@ -261,8 +261,15 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
                   fault_fbpa, fault_value);
         break;
     case 5:
-        scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient 0x%08x differs from FBPA 0",
+        scnprintf(fault, sizeof(fault), "FBPA %u PLL coefficient 0x%08x differs from the first enabled FBPA",
                   fault_fbpa, fault_value);
+        break;
+    case 6:
+        scnprintf(fault, sizeof(fault), "FBPA count 0x2243c unusable (0x%08x)", fault_value);
+        break;
+    case 7:
+        scnprintf(fault, sizeof(fault), "FBIO floorsweep fuse 0x21c14 unusable (0x%08x)",
+                  fault_value);
         break;
     default:
         scnprintf(fault, sizeof(fault), "unknown fault %u", fault_kind);

@@ -3,8 +3,9 @@
 //! Raises GV100 HBM2 memory clock from NVIDIA's driver-locked 877.5 MHz (`NDIV = 65`)
 //! to 1053.0 MHz (`NDIV = 78`, +20% bandwidth, default) or 1080.0 MHz (`NDIV = 80`, +23%)
 //! via a single write to the write-only multicast HBM PLL coefficient register `0x98BC98`,
-//! with full `PMC_BOOT_0` canary, PRI-ring read-guard, 16-partition lock polling, readback
-//! verification, and automatic rollback on failure.
+//! with full `PMC_BOOT_0` canary, PRI-ring read-guard, lock polling on every FBPA partition
+//! the FBIO floorsweep fuse leaves enabled (16 on a Tesla V100, 12 on a three-stack
+//! CMP 100-210), readback verification, and automatic rollback on failure.
 //!
 //! Hardware register map & safety invariants derived from `FBR-RAM-Downloader` (`v100-unlock`, MIT).
 use crate::gpu::registers::RegisterIo;
@@ -22,6 +23,18 @@ pub const NO_READ_END: u32 = 0x0098_c000;
 
 /// 16 FBPA memory partitions across 4 HBM2 stacks on GV100.
 pub const FBPA_COUNT: usize = 16;
+
+/// `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`): FBPA partition count of the chip. The first read of
+/// 580.178.04 `_nv030402rm` \[D\]; reads `0x10` on a Tesla V100 under the stock driver \[O\]
+/// and on the #399 CMP 100-210 (reporter's read) \[O\].
+pub const PTOP_SCAL_NUM_FBPAS: u32 = 0x0002_243c;
+/// FBIO floorsweep fuse word: bit `i` set = FBPA partition `i` is fused off. 580.178.04 reads
+/// it as OBJFUSE query `0xff000033` (`_nv029006rm`), which GV100 OBJFUSE+0x110 `_nv028950rm`
+/// resolves to fuse word `0xc14`, shift 0, mask `0xffff` \[D\]; the fuse block is at `0x21000`.
+/// Reads `0` on a Tesla V100 under the stock driver and `0xf` on the #399 CMP 100-210 \[O\].
+pub const FUSE_OPT_FBIO: u32 = 0x0002_1c14;
+/// Field mask `_nv028950rm` returns for the FBIO fuse word.
+pub const FUSE_OPT_FBIO_MASK: u32 = 0xffff;
 pub const FBPA_CFG_BASE: u32 = 0x0090_3c90;
 pub const FBPA_COEFF_BASE: u32 = 0x0090_3c98;
 pub const FBPA_STRIDE: u32 = 0x4000;
@@ -126,7 +139,7 @@ pub enum HbmUnlockStatus {
     Skipped,
     /// Card is already at or above `target_ndiv` (e.g. V100S at 1107 MHz).
     AlreadyAtOrAbove { current: HbmCoeff },
-    /// Successfully raised HBM2 clock and verified lock + readback on all 16 partitions.
+    /// Successfully raised HBM2 clock and verified lock + readback on every enabled partition.
     Unlocked {
         from: HbmCoeff,
         to: HbmCoeff,
@@ -153,8 +166,14 @@ pub enum HbmSurveyFaultKind {
     CoeffUnreadable = 3,
     /// An FBPA PLL config register reads back without `PLL_LOCK`.
     PllUnlocked = 4,
-    /// An FBPA PLL coefficient differs from the first partition's.
+    /// An FBPA PLL coefficient differs from the first enabled partition's.
     CoeffMismatch = 5,
+    /// `NV_PTOP_SCAL_NUM_FBPAS` was unreadable, `0`, or above the [`FBPA_COUNT`] partitions
+    /// this module has registers for; `value` is the raw word.
+    FbpaCountUnusable = 6,
+    /// The FBIO floorsweep fuse word was unreadable or leaves no partition enabled; `value`
+    /// is the raw word.
+    FbioFuseUnusable = 7,
 }
 
 /// First check that made [`survey_gv100_hbm_checked`] refuse the card, with the partition
@@ -162,7 +181,8 @@ pub enum HbmSurveyFaultKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HbmSurveyFault {
     pub kind: HbmSurveyFaultKind,
-    /// FBPA partition index `0..FBPA_COUNT`; [`HbmSurveyFault::NO_FBPA`] for the canary.
+    /// FBPA partition index `0..FBPA_COUNT`; [`HbmSurveyFault::NO_FBPA`] for the canary and
+    /// the enabled-partition mask.
     pub fbpa: u8,
     /// Raw word read from the register; `u32::MAX` when the read itself failed.
     pub value: u32,
@@ -205,8 +225,61 @@ fn canary_fault(io: &mut impl RegisterIo) -> Result<(), HbmSurveyFault> {
     })
 }
 
-/// Surveys all 16 GV100 FBPA partitions; returns `Some(coeff)` iff all 16 are locked,
-/// agree on the same coefficient, and pass `PMC_BOOT_0` canary before and after.
+/// Enabled-FBPA mask arithmetic of 580.178.04 `_nv030402rm` (GV100 GPU HAL slot +0x3a0) \[D\]:
+/// the 32-bit complement of the FBIO fuse field, zero-extended to 64 bits, cut to the low
+/// `num_fbpas` bits when `num_fbpas <= 64`, and `0` when the chip reports no FBPA.
+pub const fn fbio_enabled_mask(num_fbpas: u32, fbio_fuse: u32) -> u64 {
+    if num_fbpas == 0 {
+        return 0;
+    }
+    let enabled = !(fbio_fuse & FUSE_OPT_FBIO_MASK) as u64;
+    if num_fbpas <= 64 {
+        enabled & (u64::MAX >> (64 - num_fbpas))
+    } else {
+        enabled
+    }
+}
+
+/// Reads the mask of FBPA partitions the FBIO floorsweep fuse leaves enabled, the way
+/// `_nv030402rm` does: `NV_PTOP_SCAL_NUM_FBPAS`, then the FBIO fuse word (#399).
+///
+/// `None` when either read fails, when no partition is enabled, or when the chip reports
+/// more partitions than the [`FBPA_COUNT`] this module has registers for.
+pub fn gv100_enabled_fbpa_mask(io: &mut impl RegisterIo) -> Option<u16> {
+    gv100_enabled_fbpa_mask_checked(io).ok()
+}
+
+/// [`gv100_enabled_fbpa_mask`] with the reason for a refusal, as an [`HbmSurveyFault`].
+fn gv100_enabled_fbpa_mask_checked(io: &mut impl RegisterIo) -> Result<u16, HbmSurveyFault> {
+    let fault = |kind, value| HbmSurveyFault {
+        kind,
+        fbpa: HbmSurveyFault::NO_FBPA,
+        value,
+    };
+    // Both words are read, in stock order, before either is judged.
+    let num_fbpas = read_or_raw(io, PTOP_SCAL_NUM_FBPAS);
+    let fbio_fuse = read_or_raw(io, FUSE_OPT_FBIO);
+    let num_fbpas = match num_fbpas {
+        Ok(n) if n != 0 && n as usize <= FBPA_COUNT => n,
+        Ok(raw) | Err(raw) => return Err(fault(HbmSurveyFaultKind::FbpaCountUnusable, raw)),
+    };
+    let fbio_fuse = fbio_fuse.map_err(|raw| fault(HbmSurveyFaultKind::FbioFuseUnusable, raw))?;
+    match fbio_enabled_mask(num_fbpas, fbio_fuse) {
+        0 => Err(fault(HbmSurveyFaultKind::FbioFuseUnusable, fbio_fuse)),
+        // num_fbpas <= FBPA_COUNT, so the mask fits in FBPA_COUNT bits.
+        mask => Ok(mask as u16),
+    }
+}
+
+#[inline]
+const fn fbpa_enabled(mask: u16, i: usize) -> bool {
+    (mask >> i) & 1 != 0
+}
+
+/// Surveys the GV100 FBPA partitions the FBIO floorsweep fuse leaves enabled; returns
+/// `Some(coeff)` iff every one of them is locked, they agree on the same coefficient, and
+/// `PMC_BOOT_0` passes the canary before and after. Fused-off partitions answer with a PRI
+/// bus error and are not read.
 pub fn survey_gv100_hbm(io: &mut impl RegisterIo) -> Option<HbmCoeff> {
     survey_gv100_hbm_checked(io).ok()
 }
@@ -215,8 +288,14 @@ pub fn survey_gv100_hbm(io: &mut impl RegisterIo) -> Option<HbmCoeff> {
 /// reporting the first check that failed instead of collapsing every failure to `None`.
 pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, HbmSurveyFault> {
     canary_fault(io)?;
+    let enabled = gv100_enabled_fbpa_mask_checked(io)?;
+    // The mask is non-zero; its lowest enabled partition is the reference coefficient.
+    let reference = enabled.trailing_zeros() as usize;
     let mut first = 0u32;
     for i in 0..FBPA_COUNT {
+        if !fbpa_enabled(enabled, i) {
+            continue;
+        }
         let fault = |kind, value| HbmSurveyFault {
             kind,
             fbpa: i as u8,
@@ -229,7 +308,7 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
         if (cfg & CFG_PLL_LOCK) == 0 {
             return Err(fault(HbmSurveyFaultKind::PllUnlocked, cfg));
         }
-        if i == 0 {
+        if i == reference {
             first = coeff;
         } else if coeff != first {
             return Err(fault(HbmSurveyFaultKind::CoeffMismatch, coeff));
@@ -239,17 +318,21 @@ pub fn survey_gv100_hbm_checked(io: &mut impl RegisterIo) -> Result<HbmCoeff, Hb
     Ok(HbmCoeff(first))
 }
 
-/// Writes `coeff` and waits for every partition to lock and read it back. `Err(Some(fault))`
-/// means the `PMC_BOOT_0` canary refused the card before the write, so `coeff` was never
-/// written; `Err(None)` means it failed at or after the write.
+/// Writes `coeff` and waits for every enabled partition to lock and read it back.
+/// `Err(Some(fault))` means the `PMC_BOOT_0` canary or the enabled-partition mask refused the
+/// card before the write, so `coeff` was never written; `Err(None)` means it failed at or
+/// after the write.
 fn program_coeff(
     io: &mut impl RegisterIo,
     coeff: HbmCoeff,
     mut delay_us: impl FnMut(u32),
 ) -> Result<u32, Option<HbmSurveyFault>> {
     canary_fault(io).map_err(Some)?;
+    // Resolved before the write: a card whose enabled partitions cannot be told is not written.
+    let enabled = gv100_enabled_fbpa_mask_checked(io).map_err(Some)?;
     io.write32(HBMPLL_COEFF_MC, coeff.0).map_err(|_| None)?;
-    safe_read(io, fbpa_coeff(0)).ok_or(None)?;
+    // Post-write PRI probe on the first enabled partition; partition 0 may be fused off (#399).
+    safe_read(io, fbpa_coeff(enabled.trailing_zeros() as usize)).ok_or(None)?;
     if !check_canary(io) {
         return Err(None);
     }
@@ -257,6 +340,9 @@ fn program_coeff(
     for _ in 0..LOCK_TIMEOUT_POLLS {
         let mut all_locked = true;
         for i in 0..FBPA_COUNT {
+            if !fbpa_enabled(enabled, i) {
+                continue;
+            }
             match safe_read(io, fbpa_cfg(i)) {
                 Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
                 _ => {
@@ -1837,6 +1923,8 @@ mod tests {
         boot0: u32,
         coeff: [u32; FBPA_COUNT],
         cfg: [u32; FBPA_COUNT],
+        num_fbpas: u32,
+        fbio_fuse: u32,
         writes: usize,
         read_forbidden: bool,
     }
@@ -1848,6 +1936,9 @@ mod tests {
                 boot0: BOOT0_GV100,
                 coeff: [c; FBPA_COUNT],
                 cfg: [CFG_PLL_LOCK; FBPA_COUNT],
+                // Tesla V100 under the stock driver: 0x2243c = 0x10, 0x21c14 = 0.
+                num_fbpas: 0x10,
+                fbio_fuse: 0,
                 writes: 0,
                 read_forbidden: false,
             }
@@ -1863,6 +1954,12 @@ mod tests {
             if offset == PMC_BOOT_0 {
                 return Ok(self.boot0);
             }
+            if offset == PTOP_SCAL_NUM_FBPAS {
+                return Ok(self.num_fbpas);
+            }
+            if offset == FUSE_OPT_FBIO {
+                return Ok(self.fbio_fuse);
+            }
             for i in 0..FBPA_COUNT {
                 if offset == fbpa_cfg(i) {
                     return Ok(self.cfg[i]);
@@ -1877,7 +1974,11 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes += 1;
             if offset == HBMPLL_COEFF_MC {
-                self.coeff = [value; FBPA_COUNT];
+                // The multicast write reaches the partitions that exist; a fused-off one
+                // keeps answering with its bus-error word.
+                for c in self.coeff.iter_mut().filter(|c| !is_bus_error(**c)) {
+                    *c = value;
+                }
             }
             Ok(())
         }
@@ -2014,11 +2115,13 @@ mod tests {
         }
     }
 
-    /// Issue #399: the BAR0 words a CMP 100-210 (10de:1df4, 12 GB) reports for its 16 FBPA
-    /// PLLs. Partitions 0..=3 answer with a PRI bus error, 4..=15 are locked at NDIV 65.
+    /// Issue #399: the BAR0 words a CMP 100-210 (10de:1df4, 12 GB, three HBM2 stacks) reports.
+    /// `0x2243c = 0x10`, FBIO fuse `0x21c14 = 0xf`; partitions 0..=3 answer with a PRI bus
+    /// error, 4..=15 are locked (cfg `0x29`) at NDIV 65 (coeff `0x14102`).
     fn cmp_100_210_three_stack() -> MockGv100 {
         let mut gpu = MockGv100::new(65);
         assert_eq!(gpu.coeff[4], 0x0001_4102);
+        gpu.fbio_fuse = 0xf;
         gpu.cfg = [0x0000_0029; FBPA_COUNT];
         gpu.cfg[..4].fill(0xbadf_2010);
         gpu.coeff[..4].fill(0xbadf_2010);
@@ -2026,11 +2129,165 @@ mod tests {
     }
 
     #[test]
+    fn fbio_enabled_mask_matches_nv030402rm_arithmetic() {
+        // Tesla V100 under the stock driver [O]: 0x2243c = 0x10, 0x21c14 = 0.
+        assert_eq!(fbio_enabled_mask(0x10, 0), 0xffff);
+        // Issue #399 CMP 100-210 [O]: 0x2243c = 0x10, 0x21c14 = 0xf.
+        assert_eq!(fbio_enabled_mask(0x10, 0xf), 0xfff0);
+        // Only the 16-bit field _nv028950rm returns takes part.
+        assert_eq!(fbio_enabled_mask(0x10, 0xffff_000f), 0xfff0);
+        assert_eq!(fbio_enabled_mask(0x10, 0xffff), 0);
+        // No FBPA reported: stock caches 0 whatever the fuse says.
+        assert_eq!(fbio_enabled_mask(0, 0), 0);
+        assert_eq!(fbio_enabled_mask(4, 0x1), 0xe);
+        // The complement is taken in 32 bits and zero-extended, so counts above 32 keep
+        // bits 16..=31 set and never reach bit 32; above 64 nothing is cut.
+        assert_eq!(fbio_enabled_mask(32, 0), 0xffff_ffff);
+        assert_eq!(fbio_enabled_mask(64, 0), 0xffff_ffff);
+        assert_eq!(fbio_enabled_mask(65, 0xf), 0xffff_fff0);
+        assert_eq!((PTOP_SCAL_NUM_FBPAS, FUSE_OPT_FBIO), (0x2243c, 0x21c14));
+    }
+
+    #[test]
+    fn gv100_hbm_survey_and_unlock_skip_fused_off_fbpas() {
+        // Issue #399: three-stack CMP 100-210. The survey used to demand all 16 partitions.
+        let mut gpu = cmp_100_210_three_stack();
+        assert_eq!(
+            survey_gv100_hbm_checked(&mut gpu),
+            Ok(HbmCoeff(0x0001_4102))
+        );
+        assert_eq!(gv100_enabled_fbpa_mask(&mut gpu), Some(0xfff0));
+
+        // Unlock, live step and restore run on the 12 enabled partitions: the post-write
+        // probe reads FBPA 4, not fused-off FBPA 0, and the lock wait skips FBPA 0..=3.
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(
+            st,
+            HbmUnlockStatus::Unlocked {
+                from: HbmCoeff(0x0001_4102),
+                to: HbmCoeff(0x0001_5202),
+                lock_us: 0,
+            }
+        );
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::Unlocked);
+        assert_eq!(sess.current_khz, 1_107_000);
+        assert_eq!(gpu.coeff[4..], [0x0001_5202; 12]);
+        assert!(matches!(
+            sess.on_instability(&mut gpu, |_| {}),
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 78
+        ));
+        assert!(sess.restore(&mut gpu, |_| {}));
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(gpu.coeff[..4], [0xbadf_2010; 4]);
+        assert_eq!(gpu.coeff[4..], [0x0001_4102; 12]);
+        assert!(!gpu.read_forbidden);
+
+        // An enabled partition must still be readable, locked and in agreement; the
+        // reference coefficient is the first enabled partition's.
+        let mut unlocked = cmp_100_210_three_stack();
+        unlocked.cfg[4] = 0x0000_0009;
+        assert_eq!(
+            survey_gv100_hbm_checked(&mut unlocked),
+            Err(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::PllUnlocked,
+                fbpa: 4,
+                value: 0x0000_0009,
+            })
+        );
+        let mut split = cmp_100_210_three_stack();
+        split.coeff[15] = 0x0001_5202;
+        assert_eq!(
+            survey_gv100_hbm_checked(&mut split),
+            Err(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::CoeffMismatch,
+                fbpa: 15,
+                value: 0x0001_5202,
+            })
+        );
+        let mut dead = cmp_100_210_three_stack();
+        dead.cfg[9] = 0xbadf_1100;
+        assert_eq!(survey_gv100_hbm(&mut dead), None);
+
+        // Unreadable or out-of-range floorsweep inputs refuse the card before any write.
+        for (num_fbpas, fbio_fuse, kind, value) in [
+            (0u32, 0u32, HbmSurveyFaultKind::FbpaCountUnusable, 0),
+            (17, 0, HbmSurveyFaultKind::FbpaCountUnusable, 17),
+            (u32::MAX, 0, HbmSurveyFaultKind::FbpaCountUnusable, u32::MAX),
+            (
+                0xbadf_1100,
+                0,
+                HbmSurveyFaultKind::FbpaCountUnusable,
+                0xbadf_1100,
+            ),
+            (
+                0x10,
+                0xbadf_1100,
+                HbmSurveyFaultKind::FbioFuseUnusable,
+                0xbadf_1100,
+            ),
+            (0x10, 0xffff, HbmSurveyFaultKind::FbioFuseUnusable, 0xffff),
+        ] {
+            let mut gpu = MockGv100::new(65);
+            gpu.num_fbpas = num_fbpas;
+            gpu.fbio_fuse = fbio_fuse;
+            let fault = HbmSurveyFault {
+                kind,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value,
+            };
+            assert_eq!(gv100_enabled_fbpa_mask(&mut gpu), None);
+            assert_eq!(survey_gv100_hbm_checked(&mut gpu), Err(fault));
+            let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+            assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+            assert_eq!(sess.survey_fault, Some(fault));
+            assert!(!restore_gv100_hbm(&mut gpu, HbmCoeff(0x0001_4102), |_| {}));
+            assert_eq!(gpu.writes, 0);
+        }
+
+        // A chip reporting fewer partitions is surveyed on those only.
+        let mut eight = MockGv100::new(65);
+        eight.num_fbpas = 8;
+        eight.cfg[8..].fill(0xbadf_2010);
+        eight.coeff[8..].fill(0xbadf_2010);
+        assert_eq!(gv100_enabled_fbpa_mask(&mut eight), Some(0x00ff));
+        assert_eq!(survey_gv100_hbm(&mut eight), Some(HbmCoeff(0x0001_4102)));
+    }
+
+    #[test]
+    fn gv100_hbm_mask_lost_before_the_target_write_is_not_a_rollback() {
+        // FBIO fuse reads: 1 start survey, 2 unlock survey, 3 program_coeff before the target
+        // write (fails here: nothing is written), 4 the rollback's program_coeff, 5 its
+        // readback survey, 6 the survey after.
+        let mut gpu = MockGlitchGv100::new(FUSE_OPT_FBIO, 3, 4, 0xbadf_1100);
+        gpu.gpu.gpu.fbio_fuse = 0xf;
+        gpu.gpu.gpu.cfg = [0x0000_0029; FBPA_COUNT];
+        gpu.gpu.gpu.cfg[..4].fill(0xbadf_2010);
+        gpu.gpu.gpu.coeff[..4].fill(0xbadf_2010);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
+        assert_eq!(sess.outcome(st, 82), HbmOutcome::SurveyFailed);
+        assert_eq!(
+            sess.survey_fault,
+            Some(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::FbioFuseUnusable,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value: 0xbadf_1100,
+            })
+        );
+        // Only the rollback wrote, and it wrote the unchanged baseline.
+        assert_eq!(gpu.gpu.gpu.writes, 1);
+        assert_eq!(gpu.gpu.gpu.coeff[4..], [0x0001_4102; 12]);
+        assert_eq!(sess.current_khz, 877_500);
+    }
+
+    #[test]
     fn hbm_survey_reports_the_first_failed_check() {
         let mut ok = MockGv100::new(65);
         assert_eq!(survey_gv100_hbm_checked(&mut ok), Ok(HbmCoeff(0x0001_4102)));
 
+        // FBPA 0..=3 do not answer but the fuse leaves them enabled: refused at FBPA 0.
         let mut swept = cmp_100_210_three_stack();
+        swept.fbio_fuse = 0;
         assert_eq!(
             survey_gv100_hbm_checked(&mut swept),
             Err(HbmSurveyFault {
@@ -2084,7 +2341,30 @@ mod tests {
                 value: 0x1620_00a1,
             })
         );
-        for gpu in [&ok, &swept, &coeff_bad, &unlocked, &split, &other] {
+        let mut no_count = MockGv100::new(65);
+        no_count.num_fbpas = 0;
+        assert_eq!(
+            survey_gv100_hbm_checked(&mut no_count),
+            Err(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::FbpaCountUnusable,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value: 0,
+            })
+        );
+
+        let mut all_fused = MockGv100::new(65);
+        all_fused.fbio_fuse = 0xffff;
+        assert_eq!(
+            survey_gv100_hbm_checked(&mut all_fused),
+            Err(HbmSurveyFault {
+                kind: HbmSurveyFaultKind::FbioFuseUnusable,
+                fbpa: HbmSurveyFault::NO_FBPA,
+                value: 0xffff,
+            })
+        );
+        for gpu in [
+            &ok, &swept, &coeff_bad, &unlocked, &split, &other, &no_count, &all_fused,
+        ] {
             assert_eq!(gpu.writes, 0);
             assert!(!gpu.read_forbidden);
         }
@@ -2106,12 +2386,16 @@ mod tests {
         assert_eq!(HbmSurveyFaultKind::CoeffUnreadable as u32, 3);
         assert_eq!(HbmSurveyFaultKind::PllUnlocked as u32, 4);
         assert_eq!(HbmSurveyFaultKind::CoeffMismatch as u32, 5);
+        assert_eq!(HbmSurveyFaultKind::FbpaCountUnusable as u32, 6);
+        assert_eq!(HbmSurveyFaultKind::FbioFuseUnusable as u32, 7);
 
-        // Issue #399: with FBPA 0..=3 unreadable the start fails in the survey, for a requested
-        // target and for the default 0 alike, and the session carries the reason. Before, this
-        // start and a PLL that would not lock were the same silent `FailedRolledBack`.
+        // Issue #399: with FBPA 0..=3 unreadable while the fuse leaves them enabled, the start
+        // fails in the survey, for a requested target and for the default 0 alike, and the
+        // session carries the reason. Before, this start and a PLL that would not lock were
+        // the same silent `FailedRolledBack`.
         for target in [82u8, 0u8] {
             let mut swept = cmp_100_210_three_stack();
+            swept.fbio_fuse = 0;
             let (sess, st) = HbmSession::begin(&mut swept, target, |_| {});
             assert_eq!(st, HbmUnlockStatus::FailedRolledBack);
             assert_eq!(sess.outcome(st, target), HbmOutcome::SurveyFailed);
