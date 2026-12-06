@@ -3812,6 +3812,33 @@ mod tests {
         let mut hw = CeHw::sxm2(map_of(13));
         assert!(configure_gv100_ce_record(&mut hw, &GV100_CE_AUTOCONFIG[0]));
         assert_eq!(hw.map, map_of(0));
+        // A map write that lands but reports an error still fails: the write is not trusted
+        // even when the readback happens to match.
+        let mut io = WriteLandsButErrs {
+            hw: CeHw::sxm2(map_of(13)),
+            offset: CE_PCE2LCE_CONFIG_BASE + 8,
+        };
+        assert!(!configure_gv100_ce_record(&mut io, &GV100_CE_AUTOCONFIG[0]));
+        assert_eq!(io.hw.map, map_of(0));
+    }
+
+    /// [`CeHw`] whose writes of `offset` take effect but return an error.
+    struct WriteLandsButErrs {
+        hw: CeHw,
+        offset: u32,
+    }
+
+    impl RegisterIo for WriteLandsButErrs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.hw.write32(offset, value)?;
+            if offset == self.offset {
+                return Err(NvStatus(0x40));
+            }
+            Ok(())
+        }
     }
 
     #[test]
