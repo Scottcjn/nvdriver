@@ -23,6 +23,7 @@
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "gr_reset_ticket.h"
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -37,7 +38,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
-    struct completion runtime_gr_reset_done;
+    wait_queue_head_t runtime_gr_reset_wq;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
@@ -48,9 +49,9 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     bool runtime_gr_reset_req;
-    /* Set when a GR reset is requested, cleared only when the worker completes it: unlike
-     * the requester's wait, it covers a worker that outlives a timed-out request (#500). */
-    bool runtime_gr_reset_busy;
+    /* Every GR reset requested and not completed yet, including one whose requester timed
+     * out and one queued behind it (#500; gr_reset_ticket.h). */
+    struct nv_rs_gr_reset_tickets runtime_gr_reset;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -693,6 +694,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                             msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
+        /* The reset the caller now runs serves every request made so far. */
+        nv_rs_gr_reset_ticket_take(&owner->runtime_gr_reset);
         return 1;
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
@@ -761,37 +764,43 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
-    owner->runtime_gr_reset_rc = rc;
-    smp_store_release(&owner->runtime_gr_reset_busy, false);
-    complete(&owner->runtime_gr_reset_done);
+    /* rc first: a requester reads it once it sees its ticket done. With overlapping
+     * requests it may be the result of a later reset than its own, which also covers it. */
+    WRITE_ONCE(owner->runtime_gr_reset_rc, rc);
+    nv_rs_gr_reset_ticket_complete(&owner->runtime_gr_reset);
+    wake_up_all(&owner->runtime_gr_reset_wq);
 }
 
 /* Whether a GR reset requested of this GPU's runtime worker has not completed yet. The
  * worker writes NV_PMC_ENABLE without the RM API node lock, and its requester may already
  * have given up (it times out after 5 s without cancelling), so a CE map pass, which runs
- * under the node lock, checks this and defers (#500). Requests are made under the node lock
- * too, so none can start while a pass that saw false is running. */
+ * under the node lock, checks this and defers (#500). It stays true while any request is
+ * outstanding, so a request queued behind a timed-out one is covered too. Requests are made
+ * under the node lock as well, so none can start while a pass that saw false is running. */
 bool nv_rs_runtime_gr_reset_busy(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    return owner && smp_load_acquire(&owner->runtime_gr_reset_busy);
+    return owner && nv_rs_gr_reset_in_flight(&owner->runtime_gr_reset);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
+    u64 ticket;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
-    reinit_completion(&owner->runtime_gr_reset_done);
-    owner->runtime_gr_reset_rc = -EIO;
-    smp_store_release(&owner->runtime_gr_reset_busy, true);
-    WRITE_ONCE(owner->runtime_gr_reset_req, true);
+    /* The ticket is published before the flag, so the worker that sees the flag takes it. A
+     * completion of an earlier reset (whose requester timed out) does not end this wait. */
+    ticket = nv_rs_gr_reset_ticket_request(&owner->runtime_gr_reset);
+    smp_store_release(&owner->runtime_gr_reset_req, true);
     wake_up(&owner->runtime_wq);
-    left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
+    left = wait_event_timeout(owner->runtime_gr_reset_wq,
+                              nv_rs_gr_reset_ticket_done(&owner->runtime_gr_reset, ticket),
+                              msecs_to_jiffies(5000));
     if (left == 0)
         return -ETIMEDOUT;
-    return owner->runtime_gr_reset_rc;
+    return READ_ONCE(owner->runtime_gr_reset_rc);
 }
 
 /* Must be called with owner->runtime_lock held. If a previously timed-out
@@ -854,14 +863,14 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
     init_completion(&owner->runtime_stopped);
-    init_completion(&owner->runtime_gr_reset_done);
+    init_waitqueue_head(&owner->runtime_gr_reset_wq);
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
-    owner->runtime_gr_reset_busy = false;
+    nv_rs_gr_reset_tickets_init(&owner->runtime_gr_reset);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
