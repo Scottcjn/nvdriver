@@ -6274,8 +6274,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpu_ce_map_pass(gpu_id, gv100, unconfirmed, read);
     }
 
-    /// On an open of the device node `minor` of a GV100 whose CE facts are loaded (a GPU
-    /// already started): the fact-only part of retrying what an earlier CE map pass left
+    /// On an open of the device node `minor` of a GV100 whose attach registers were already
+    /// read (an earlier open attached it; [`Self::gpu_open`] alone only marks the facts
+    /// `Unknown`, and the first attach reads the registers itself): the fact-only part of retrying what an earlier CE map pass left
     /// pending, without waiting for another activation. Re-reads the facts if an earlier
     /// re-read failed or the unconfirmed set `cache` holds for `address` differs from the one
     /// they hide ([`Self::gpu_ce_map_pass`] with no map change); touches no runlist.
@@ -6293,10 +6294,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
             return false;
         };
-        let loaded_gv100 = self.gpus.facts(gpu_id).is_some_and(|facts| {
-            facts.arch()[0] == 0x140 && !matches!(facts.ce, CeState::NotLoaded)
-        });
-        if !loaded_gv100 {
+        let attached_gv100 = self
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|facts| facts.arch()[0] == 0x140 && facts.display_fuse.is_some());
+        if !attached_gv100 {
             return false;
         }
         let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));

@@ -18126,14 +18126,17 @@ fn gv100_open_of_a_started_gpu_retries_a_failed_fact_reread() {
     let cache = Gv100CeTopologyCache::new();
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
-    // Before the first attach nothing is read: the attach reads the registers itself.
+    // Before the first attach nothing is read, and no pulse retry is asked for even with a
+    // pulse pending: the attach reads the registers itself and hides the set.
     node.gpu_open(0).unwrap();
+    assert!(cache.set_unconfirmed_lces(ADDR, 1 << 2));
     let mut read = false;
     assert!(!node.gpu_ce_open_retry(0, &cache, Some(ADDR), || {
         read = true;
         None
     }));
     assert!(!read);
+    cache.set_unconfirmed_lces(ADDR, 0);
     node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
         .unwrap();
     // A phase-2 pass changed the map and its re-read failed: the facts are unknown.
