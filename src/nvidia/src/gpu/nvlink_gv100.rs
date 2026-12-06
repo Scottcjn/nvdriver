@@ -1210,8 +1210,14 @@ pub fn gv100_ce_autoconfig_select(
 }
 
 /// Writes the CE prod words (`0x104204 = 0x40`, `0x104200 = 0xc242`, `0x104414 + pce * 0x80
-/// = 0xa`), then `record`'s map in the order the 580.178.04 writer `_nv019073rm` uses.
-pub fn configure_gv100_ce_record<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) {
+/// = 0xa`), then `record`'s map in the order the 580.178.04 writer `_nv019073rm` uses, unless
+/// the hardware already holds it (it is then not written again). Returns whether the map
+/// reads back as `record` afterwards: `false` when a map write failed or did not latch, or the
+/// map could not be read.
+pub fn configure_gv100_ce_record<R: RegisterIo>(
+    regs: &mut R,
+    record: &Gv100CeAutoConfigRecord,
+) -> bool {
     wr(regs, CE_PCE_OPT, 0x0000_0040);
     wr(regs, CE_LCE_OPT, 0x0000_c242);
     for pce in 0u32..9u32 {
@@ -1221,7 +1227,8 @@ pub fn configure_gv100_ce_record<R: RegisterIo>(regs: &mut R, record: &Gv100CeAu
             0x0000_000a,
         );
     }
-    let _ = write_gv100_ce_map(regs, record);
+    gv100_ce_map_matches(regs, record)
+        || (write_gv100_ce_map(regs, record) && gv100_ce_map_matches(regs, record))
 }
 
 /// The writer's map order (`_nv019073rm`, [T] `b3-bar0.txt`): `GRCE_CONFIG(0..2) = 0`, then
@@ -1462,6 +1469,11 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
 /// attempt wrote the map and then failed this check), the CEs are held, released and verified
 /// again. An all-ones or PRI error read of `NV_PMC_ENABLE` on entry fails the call before any
 /// write, even when the map already matches.
+///
+/// After the release the prod words are written ([`configure_gv100_ce_record`]). A map that
+/// still reads back as `record` is not written again. One that no longer does is written once
+/// more, and the call fails unless it then reads back. On that failure the CEs stay released:
+/// bring-up fails the level, so no channel is created on that map.
 pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     record: &Gv100CeAutoConfigRecord,
@@ -1512,7 +1524,9 @@ fn reset_and_configure<R: RegisterIo, D: FnMut(u32)>(
         }
         delay_us(20);
     }
-    configure_gv100_ce_record(regs, record);
+    if !configure_gv100_ce_record(regs, record) {
+        return Err(INVALID_STATE);
+    }
     Ok(changed)
 }
 
@@ -3132,14 +3146,10 @@ mod tests {
             .unwrap();
         assert!(changed);
         assert_eq!((hw.map, hw.pmc, delays), (map_of(13), PMC_RUNNING, 2));
-        // The first full map is written with the CEs in reset, the second (prod sequence)
-        // with them running again.
-        let pmc_at: [u32; 26] = core::array::from_fn(|i| hw.map_writes().nth(i).unwrap().2);
-        assert!(pmc_at[..13].iter().all(|&p| p & PMC_ENABLE_ALL_CE == 0));
-        assert!(pmc_at[13..]
-            .iter()
-            .all(|&p| p & PMC_ENABLE_ALL_CE == PMC_ENABLE_ALL_CE));
-        assert_eq!(hw.map_writes().count(), 26);
+        // The full map is written once, with the CEs in reset. The prod sequence after the
+        // release finds it in place and does not write it again.
+        assert!(hw.map_writes().all(|(_, _, p)| p & PMC_ENABLE_ALL_CE == 0));
+        assert_eq!(hw.map_writes().count(), 13);
         // A GRCE difference alone also counts as a change.
         let mut hw = CeHw::sxm2(map_of(13));
         hw.map[10] = 0;
@@ -3727,6 +3737,81 @@ mod tests {
             Ok(false)
         );
         assert_eq!(hw.pmc_writes(), 0);
+    }
+
+    #[test]
+    fn bringup_never_rewrites_a_map_that_reads_back() {
+        // 0 -> 13: the map is written and read back with the CEs held. Once they run it is not
+        // written again (a PCE written while its CE runs may not latch, #134).
+        let mut hw = CeHw::sxm2(map_of(0));
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {}),
+            Ok(true)
+        );
+        assert_eq!(hw.map, map_of(13));
+        assert_eq!(hw.map_writes().count(), GV100_CE_MAP_WORDS + 2);
+        assert!(hw
+            .map_writes()
+            .all(|(_, _, pmc)| pmc & PMC_ENABLE_ALL_CE == 0));
+        // The map already holds the record and every CE runs: no map write at all.
+        let mut hw = CeHw::sxm2(map_of(13));
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {}),
+            Ok(false)
+        );
+        assert_eq!(hw.map_writes().count(), 0);
+    }
+
+    /// [`CeHw`] where PCE 2 drops its LCE (to `0xf`) when the CEs leave reset, and where CE map
+    /// writes made while any CE runs do not latch (#134).
+    struct PceDropsOnRelease {
+        hw: CeHw,
+    }
+
+    impl RegisterIo for PceDropsOnRelease {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if map_slot(offset).is_some() && self.hw.pmc & PMC_ENABLE_ALL_CE != 0 {
+                return Ok(());
+            }
+            let held = self.hw.pmc & PMC_ENABLE_ALL_CE == 0;
+            self.hw.write32(offset, value)?;
+            if offset == PMC_ENABLE && held && value & PMC_ENABLE_ALL_CE != 0 {
+                self.hw.map[2] = 0xf;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bringup_fails_when_the_map_no_longer_reads_back_after_the_release() {
+        // 13 -> 0 at bring-up: the map reads back while the CEs are held, then PCE 2 loses its
+        // LCE when they are released. Bring-up must fail and cache nothing, not report record 0.
+        let cache = Gv100CeTopologyCache::new();
+        let mut io = PceDropsOnRelease {
+            hw: CeHw::sxm2(map_of(13)),
+        };
+        let out = gv100_ce_bringup(&mut io, &cache, Some(ADDR), true, true, |_| {});
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(cache.lookup(ADDR), None);
+        assert!(!GV100_CE_AUTOCONFIG[0].is_programmed_in(&io.hw.map));
+    }
+
+    #[test]
+    fn configure_reports_whether_the_map_reads_back() {
+        // The map differs and the PCE 2 write fails: not programmed.
+        let mut io = faulty(map_of(13), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        assert!(!configure_gv100_ce_record(&mut io, &GV100_CE_AUTOCONFIG[0]));
+        // The map already holds the record: nothing to rewrite, so the same fault is harmless.
+        let mut io = faulty(map_of(0), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        assert!(configure_gv100_ce_record(&mut io, &GV100_CE_AUTOCONFIG[0]));
+        assert_eq!(io.hw.map_writes().count(), 0);
+        // A differing map that every write reaches.
+        let mut hw = CeHw::sxm2(map_of(13));
+        assert!(configure_gv100_ce_record(&mut hw, &GV100_CE_AUTOCONFIG[0]));
+        assert_eq!(hw.map, map_of(0));
     }
 
     #[test]
