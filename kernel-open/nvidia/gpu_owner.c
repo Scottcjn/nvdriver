@@ -543,6 +543,10 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool nvlink_ce_live_switch;
+module_param(nvlink_ce_live_switch, bool, 0444);
+MODULE_PARM_DESC(nvlink_ce_live_switch, "Experimental, untested on NVLink hardware: after NVLink links train, reprogram the GV100 copy engine map (PCE2LCE) on the running GPU to the NVLink layout, and retry an unfinished reprogram when the device is opened. Off: the map set at bring-up stays (default: 0)");
+bool nv_rs_nvlink_ce_live_switch(void) { return nvlink_ce_live_switch; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");

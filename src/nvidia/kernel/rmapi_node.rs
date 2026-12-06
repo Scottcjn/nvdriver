@@ -1840,6 +1840,7 @@ pub(crate) unsafe fn activate_runtime(
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
             fn nv_rs_rmapi_node_lock();
             fn nv_rs_rmapi_node_unlock();
+            fn nv_rs_nvlink_ce_live_switch() -> bool;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -1899,12 +1900,19 @@ pub(crate) unsafe fn activate_runtime(
             // CE auto-config record get their attach-time CE facts re-read, or a client would
             // be given an LCE without PCEs; so does a GPU whose last re-read failed or whose
             // unconfirmed LCEs changed (no runlist is touched for that).
-            nv_rs_rmapi_node_lock();
-            let ce_changes = engines.update_ce_maps(None);
-            for &(gid, changed, unconfirmed) in ce_changes.ids() {
-                node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
+            //
+            // Off unless `nvlink_ce_live_switch=1` (experimental, untested on NVLink
+            // hardware). Off, nothing here writes the map, so it stays the bring-up record
+            // that phase 1 read back, and the CE facts gpu_ce_after_bringup read above
+            // describe it; no unconfirmed pulse or pending restore is ever recorded.
+            if nv_rs_nvlink_ce_live_switch() {
+                nv_rs_rmapi_node_lock();
+                let ce_changes = engines.update_ce_maps(None);
+                for &(gid, changed, unconfirmed) in ce_changes.ids() {
+                    node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
+                }
+                nv_rs_rmapi_node_unlock();
             }
-            nv_rs_rmapi_node_unlock();
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
@@ -4594,11 +4602,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
 /// and every GR reset request, as [`crate::rmapi_engine::LiveEnginePool::update_ce_maps`]
 /// requires. Nothing runs for a GPU that is not started.
 ///
+/// Nothing runs at all unless `nvlink_ce_live_switch=1`: without the live switch no pulse
+/// or restore is left pending, and the retry would take a shared reference to the engine
+/// pool that UVM's channel paths (under `nv_rs_rm_api_lock`, not this lock) may mutate.
+///
 /// # Safety
 /// The caller holds the node lock; `node` is the live node.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn ce_retry_on_open(node: &mut Node, minor: u32) {
     unsafe {
+        unsafe extern "C" {
+            fn nv_rs_nvlink_ce_live_switch() -> bool;
+        }
+        if !nv_rs_nvlink_ce_live_switch() {
+            return;
+        }
         let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor) else {
             return;
         };

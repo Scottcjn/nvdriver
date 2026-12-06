@@ -5406,8 +5406,9 @@ impl LiveEnginePool {
     }
 
     /// Marks `gpu_id` as MINION-ready and discovers & trains all GV100 NVLink 2.0 peer links
-    /// across all currently active `nvlink_ready` GPUs. The caller then runs #500 phase 2,
-    /// [`Self::update_ce_maps`], under the RM API node lock whether or not a link came up.
+    /// across all currently active `nvlink_ready` GPUs. With `nvlink_ce_live_switch=1` the
+    /// caller then runs #500 phase 2, [`Self::update_ce_maps`], under the RM API node lock
+    /// whether or not a link came up; by default it does not.
     #[inline(never)]
     pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
