@@ -1221,24 +1221,24 @@ pub fn configure_gv100_ce_record<R: RegisterIo>(regs: &mut R, record: &Gv100CeAu
             0x0000_000a,
         );
     }
-    write_gv100_ce_map(regs, record);
+    let _ = write_gv100_ce_map(regs, record);
 }
 
 /// The writer's map order (`_nv019073rm`, [T] `b3-bar0.txt`): `GRCE_CONFIG(0..2) = 0`, then
 /// `PCE2LCE_CONFIG(0..9)`, then the record's GRCE words.
-fn write_gv100_ce_map<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) {
-    wr(regs, CE_GRCE_CONFIG_0, 0);
-    wr(regs, CE_GRCE_CONFIG_1, 0);
+/// Every word is written even after a failed one; returns whether all writes succeeded.
+fn write_gv100_ce_map<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) -> bool {
+    let mut ok = regs.write32(CE_GRCE_CONFIG_0, 0).is_ok();
+    ok &= regs.write32(CE_GRCE_CONFIG_1, 0).is_ok();
     for (pce, &lce) in record.pce2lce_raw.iter().enumerate() {
-        wr(
-            regs,
-            CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4,
-            u32::from(lce),
-        );
+        ok &= regs
+            .write32(CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, u32::from(lce))
+            .is_ok();
     }
     let grce = record.grce_words();
-    wr(regs, CE_GRCE_CONFIG_0, grce[0]);
-    wr(regs, CE_GRCE_CONFIG_1, grce[1]);
+    ok &= regs.write32(CE_GRCE_CONFIG_0, grce[0]).is_ok();
+    ok &= regs.write32(CE_GRCE_CONFIG_1, grce[1]).is_ok();
+    ok
 }
 
 /// `NV_PMC_ENABLE` and its GV100 copy-engine bits (CE0..CE8). Bring-up holds all of them
@@ -1364,7 +1364,7 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
     if gv100_ce_map_matches(regs, record) {
         return false;
     }
-    write_gv100_ce_map(regs, record);
+    let _ = write_gv100_ce_map(regs, record);
     true
 }
 
@@ -1380,7 +1380,10 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
 /// The map is written only once a read of `NV_PMC_ENABLE` shows every CE bit clear. If that
 /// read fails, returns all ones or a PRI error word, or still shows a CE bit, the value read
 /// on entry is written back and the call fails without touching the map. A failed or invalid
-/// read after the CEs are released also fails the call.
+/// read after the CEs are released, or one that still shows any CE bit clear, also fails the
+/// call. When the map already matches but `NV_PMC_ENABLE` shows a CE bit clear (an earlier
+/// attempt wrote the map and then failed this check), the CEs are held, released and verified
+/// again.
 pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     record: &Gv100CeAutoConfigRecord,
@@ -1400,7 +1403,9 @@ fn reset_and_configure<R: RegisterIo, D: FnMut(u32)>(
     const INVALID_STATE: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x40);
     let pmc = regs.read32(PMC_ENABLE)?;
     let changed = !gv100_ce_map_matches(regs, record);
-    if changed || force {
+    // A CE an earlier attempt left in reset (its release did not read back) is released and
+    // verified again even though that attempt already wrote the map.
+    if changed || force || pmc & PMC_ENABLE_ALL_CE != PMC_ENABLE_ALL_CE {
         if is_pri_error(pmc) {
             // Without NV_PMC_ENABLE the CEs cannot be held in reset, and a PCE written while
             // its CE runs may not latch (#134): fail closed rather than write the map
@@ -1414,9 +1419,10 @@ fn reset_and_configure<R: RegisterIo, D: FnMut(u32)>(
             return Err(INVALID_STATE);
         }
         delay_us(20);
-        write_gv100_ce_map(regs, record);
+        let _ = write_gv100_ce_map(regs, record);
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
-        if is_pri_error(regs.read32(PMC_ENABLE)?) {
+        let released = regs.read32(PMC_ENABLE)?;
+        if is_pri_error(released) || released & PMC_ENABLE_ALL_CE != PMC_ENABLE_ALL_CE {
             return Err(INVALID_STATE);
         }
         delay_us(20);
@@ -2496,14 +2502,26 @@ mod tests {
         assert_eq!(hw.map, map_of(13));
         assert_eq!(hw.pmc, 0x4200_1120);
         assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
-        // The later bring-up configure then needs no CE reset.
+        // The level-3 engine reset then starts every CE, and the later bring-up configure
+        // needs no CE reset.
+        let mut running = CeHw::sxm2(hw.map);
+        let mut delays = 0;
+        let changed =
+            reset_and_configure_gv100_ce_pce2lce(&mut running, &GV100_CE_AUTOCONFIG[13], |_| {
+                delays += 1
+            })
+            .unwrap();
+        assert_eq!((changed, delays, running.pmc_writes()), (false, 0, 0));
+        // Had a CE stayed disabled, the configure releases and verifies every CE although the
+        // map already matches.
         let mut delays = 0;
         let changed =
             reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {
                 delays += 1
             })
             .unwrap();
-        assert_eq!((changed, delays), (false, 0));
+        assert_eq!((changed, delays), (false, 2));
+        assert_eq!(hw.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
         // CEs running: never touch the map here.
         let mut hw = CeHw::sxm2(map_of(0));
         assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
@@ -3046,6 +3064,53 @@ mod tests {
             Err(NvStatus(0x40))
         );
         assert_eq!(hw.n, 0);
+    }
+
+    /// [`CeHw`] whose `NV_PMC_ENABLE` writes never set the bits in `stuck_off` (a CE that does
+    /// not leave reset).
+    struct CeStaysInReset {
+        hw: CeHw,
+        stuck_off: u32,
+    }
+
+    impl RegisterIo for CeStaysInReset {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            let value = if offset == PMC_ENABLE {
+                value & !self.stuck_off
+            } else {
+                value
+            };
+            self.hw.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn bringup_fails_when_a_ce_stays_in_reset_after_the_release() {
+        // 0 -> 13 at bring-up: the release write does not take CE2 (bit 21) out of reset. The
+        // readback is a valid word, but the bring-up must not report success.
+        let mut io = CeStaysInReset {
+            hw: CeHw::sxm2(map_of(0)),
+            stuck_off: 1 << 21,
+        };
+        let out = reset_and_configure_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13], |_| {});
+        assert_eq!(out, Err(NvStatus(0x40)));
+        // The next attempt finds the map already written. It must still see CE2 in reset and
+        // fail, not skip the check because the map matches.
+        let out = reset_and_configure_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13], |_| {});
+        assert_eq!(out, Err(NvStatus(0x40)));
+        // Once the CE leaves reset, a later attempt with the map in place releases and verifies
+        // every CE and succeeds; the map did not differ.
+        io.stuck_off = 0;
+        let out = reset_and_configure_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13], |_| {});
+        assert_eq!(out, Ok(false));
+        assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+        // With every CE running and the map in place nothing is held in reset.
+        io.hw.n = 0;
+        let out = reset_and_configure_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13], |_| {});
+        assert_eq!((out, io.hw.pmc_writes()), (Ok(false), 0));
     }
 
     #[test]
