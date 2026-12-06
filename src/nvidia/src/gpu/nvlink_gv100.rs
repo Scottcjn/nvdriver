@@ -4063,11 +4063,16 @@ mod tests {
             |_| {},
         );
         assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Untracked, 0));
-        // A failed reservation gives back what it took in the other tables.
         assert_eq!(cache.lookup(ADDR), None);
+        // One failed reservation gives back what it took in the other tables.
+        let probe = Gv100CeTopologyCache::new();
+        for address in 1..=Gv100CeTopologyCache::SLOTS as u32 {
+            assert!(probe.set_unconfirmed_lces(0x1000 + address, 1));
+        }
+        assert!(probe.reserve(ADDR).is_none());
         assert!(
             (1..=Gv100CeTopologyCache::SLOTS as u32)
-                .all(|a| cache.store(0x2000 + a, &Gv100CeTopology::EMPTY)),
+                .all(|a| probe.store(0x2000 + a, &Gv100CeTopology::EMPTY)),
             "the topology slot reserved for ADDR was released"
         );
         let cache = Gv100CeTopologyCache::new();
@@ -4088,6 +4093,11 @@ mod tests {
         // Committing with nothing to record frees every reserved slot.
         cache.commit(slots, None, 0, 0);
         assert!(cache.set_unconfirmed_lces(0x1001, 1));
+        assert!(
+            (1..=Gv100CeTopologyCache::SLOTS as u32)
+                .all(|a| cache.store(0x3000 + a, &Gv100CeTopology::EMPTY)),
+            "the reserved topology slot was released"
+        );
     }
 
     #[test]
@@ -4101,6 +4111,10 @@ mod tests {
             assert!(cache.set_pending_restore(0x1000 + address, 1));
         }
         assert!(!cache.store(0x2000, &Gv100CeTopology::EMPTY), "full");
+        // The reserved slots are ADDR's own: reserving again or storing finds them.
+        assert!(cache.reserve(ADDR).is_some());
+        assert!(cache.set_unconfirmed_lces(ADDR, 1 << 2));
+        assert!(cache.store(ADDR, &Gv100CeTopology::EMPTY));
         // The outcome of ADDR's pass is still recorded in full.
         cache.commit(slots, Some(&GV100_CE_AUTOCONFIG[13]), 1 << 7, 1 << 6);
         assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
@@ -4191,6 +4205,8 @@ mod tests {
         FirstWriteErr(u32),
         /// The first `n` CE map writes land; every later one returns an error.
         MapWritesStopAfter(usize),
+        /// CE map write attempt `i` (counting from 0) returns an error when `fails(i)`.
+        MapWriteAttempts(fn(usize) -> bool),
     }
 
     impl RegisterIo for Faulty {
@@ -4200,6 +4216,12 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             if self.armed {
                 match self.fault {
+                    Fault::MapWriteAttempts(fails) if map_slot(offset).is_some() => {
+                        self.map_writes += 1;
+                        if fails(self.map_writes - 1) {
+                            return Err(NvStatus(0x40));
+                        }
+                    }
                     Fault::MapWritesStopAfter(n) if map_slot(offset).is_some() => {
                         if self.map_writes >= n {
                             return Err(NvStatus(0x40));
@@ -4355,6 +4377,25 @@ mod tests {
         assert_eq!((io.hw.map, cache.unconfirmed_lces(ADDR)), (map_of(0), 0));
         assert_eq!(offered(&mut io, update.unconfirmed), 0x0f);
         assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+
+        // 0 -> 5 again, PCE 2 failing in both record writes (attempts 4 and 17 of 13 each), and
+        // the first write-back failing entirely (attempts 26..39): the second one restores it.
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let mut io = faulty(
+            map_of(0),
+            Fault::MapWriteAttempts(|i| i == 4 || i == 17 || (26..39).contains(&i)),
+        );
+        let update = peer(&mut io, &cache, Some(ADDR), &key5, &v100_engines(), |_| {});
+        assert_eq!(io.map_writes, 52, "two record writes, two write-backs");
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::MapRestored {
+                pulsed: 0,
+                unverified: 0
+            }
+        );
+        assert_eq!(io.hw.map, map_of(0));
 
         // Record 5 -> 6 where every CE map write after PCE 4 fails, the restore included. The
         // hardware keeps [2, 3, 4, 4, 4, 1, f, f, f]: LCEs 2 and 3 hold the same PCEs in the
