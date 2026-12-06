@@ -1867,6 +1867,10 @@ pub enum Gv100CeSwitch {
     /// so a pulse that fails to flush could not be remembered. Nothing was touched
     /// ([`gv100_ce_peer_update`] only).
     Untracked,
+    /// A GR reset of this GPU is still running on its runtime worker (its requester may have
+    /// timed out); the worker writes `NV_PMC_ENABLE` too. Nothing was touched; the pending
+    /// state stays for the next pass ([`gv100_ce_peer_update`] only).
+    Deferred,
 }
 
 /// Calls `pulse(lce)` for every LCE a switch from `old` to `record` must reset, each once:
@@ -2166,7 +2170,8 @@ impl Gv100CePeerUpdate {
 /// or a map that did not read back is repeated by the next update rather than remembered as
 /// done. The unconfirmed set and the pending restore are kept in `cache` per address across
 /// updates, whatever record they select; a GPU whose state cannot be kept (no address, no
-/// free slot) is never switched ([`Gv100CeSwitch::Untracked`]).
+/// free slot) is never switched ([`Gv100CeSwitch::Untracked`]). With `gr_reset_busy` nothing
+/// is touched ([`Gv100CeSwitch::Deferred`]).
 #[allow(clippy::too_many_arguments)]
 pub fn gv100_ce_peer_update<R, C, D>(
     regs: &mut R,
@@ -2174,6 +2179,7 @@ pub fn gv100_ce_peer_update<R, C, D>(
     address: Option<u32>,
     key: &Gv100CeTopology,
     engines: &Gv100CeEngines,
+    gr_reset_busy: bool,
     still_current: C,
     delay_us: D,
 ) -> Gv100CePeerUpdate
@@ -2188,6 +2194,15 @@ where
     let tracked = address.filter(|&a| cache.can_track_unconfirmed(a));
     let unconfirmed = tracked.map_or(0, |a| cache.unconfirmed_lces(a));
     let mut restore = tracked.map_or(0, |a| cache.pending_restore(a));
+    if gr_reset_busy {
+        return Gv100CePeerUpdate {
+            choice,
+            cached,
+            switch: Gv100CeSwitch::Deferred,
+            unconfirmed,
+            restore,
+        };
+    }
     let switch = match tracked {
         Some(_) => switch_gv100_ce_pce2lce(
             regs,
@@ -2506,7 +2521,7 @@ mod tests {
         out
     }
 
-    /// [`gv100_ce_peer_update`] with links that never change.
+    /// [`gv100_ce_peer_update`] with no GR reset running and links that never change.
     fn peer<R: RegisterIo, D: FnMut(u32)>(
         regs: &mut R,
         cache: &Gv100CeTopologyCache,
@@ -2515,7 +2530,16 @@ mod tests {
         engines: &Gv100CeEngines,
         delay_us: D,
     ) -> Gv100CePeerUpdate {
-        gv100_ce_peer_update(regs, cache, address, key, engines, |_| true, delay_us)
+        gv100_ce_peer_update(
+            regs,
+            cache,
+            address,
+            key,
+            engines,
+            false,
+            |_| true,
+            delay_us,
+        )
     }
 
     #[test]
@@ -3976,6 +4000,7 @@ mod tests {
             Some(ADDR),
             &mesh_key(),
             &v100_engines(),
+            false,
             |hw: &mut CeHw| {
                 // Called once every runlist is preempted, before the map is written.
                 preempts_seen = hw
@@ -4035,6 +4060,45 @@ mod tests {
         assert!(matches!(update.switch, Gv100CeSwitch::Switched { .. }));
         assert_eq!(io.hw.map, map_of(13));
         assert_eq!(cache.unconfirmed_lces(ADDR), 0);
+    }
+
+    #[test]
+    fn gr_reset_in_flight_defers_the_pass() {
+        // LCE 2 unconfirmed and a restore pending from an earlier pass; the GPU's runtime
+        // worker is still in a GR reset: nothing is touched and both stay pending.
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        assert!(cache.set_unconfirmed_lces(ADDR, 1 << 2));
+        assert!(cache.set_pending_restore(ADDR, 1 << 6));
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 6;
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            true,
+            |_: &mut CeHw| true,
+            |_| {},
+        );
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Deferred, 0));
+        assert!(!update.changed());
+        assert_eq!((update.unconfirmed, update.restore), (1 << 2, 1 << 6));
+        assert_eq!(cache.unconfirmed_lces(ADDR), 1 << 2);
+        assert_eq!(cache.pending_restore(ADDR), 1 << 6);
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+        // Once the reset is done, the pass runs: restore first, then the switch.
+        let update = peer(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(matches!(update.switch, Gv100CeSwitch::Switched { .. }));
+        assert_eq!((hw.sched, cache.pending_restore(ADDR)), (0, 0));
     }
 
     #[test]

@@ -48,6 +48,9 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     bool runtime_gr_reset_req;
+    /* Set when a GR reset is requested, cleared only when the worker completes it: unlike
+     * the requester's wait, it covers a worker that outlives a timed-out request (#500). */
+    bool runtime_gr_reset_busy;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -759,7 +762,19 @@ void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
     if (!owner)
         return;
     owner->runtime_gr_reset_rc = rc;
+    smp_store_release(&owner->runtime_gr_reset_busy, false);
     complete(&owner->runtime_gr_reset_done);
+}
+
+/* Whether a GR reset requested of this GPU's runtime worker has not completed yet. The
+ * worker writes NV_PMC_ENABLE without the RM API node lock, and its requester may already
+ * have given up (it times out after 5 s without cancelling), so a CE map pass, which runs
+ * under the node lock, checks this and defers (#500). Requests are made under the node lock
+ * too, so none can start while a pass that saw false is running. */
+bool nv_rs_runtime_gr_reset_busy(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && smp_load_acquire(&owner->runtime_gr_reset_busy);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
@@ -770,6 +785,7 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
         return -ENODEV;
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
+    smp_store_release(&owner->runtime_gr_reset_busy, true);
     WRITE_ONCE(owner->runtime_gr_reset_req, true);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
@@ -845,6 +861,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
+    owner->runtime_gr_reset_busy = false;
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;

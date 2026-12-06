@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
+    fn nv_rs_runtime_gr_reset_busy(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
@@ -5756,10 +5757,13 @@ impl LiveEnginePool {
     ///
     /// After the preempts and before the map write, the links are sampled again; if they no
     /// longer give the key the record was selected for, the switch is abandoned and the next
-    /// pass selects again.
+    /// pass selects again. A GPU whose runtime worker is still in a GR reset (it writes
+    /// `NV_PMC_ENABLE` without this lock, possibly after its requester timed out) is skipped
+    /// with its pending state kept.
     ///
     /// The caller must hold `nv_rs_rmapi_node_lock`, which serializes every client runlist
-    /// submit and preempt and the internal scrubber, on every GPU this touches. Run it after every training pass, so a map an earlier pass could not program
+    /// submit and preempt, every GR reset request and the internal scrubber, on every GPU this
+    /// touches. Run it after every training pass, so a map an earlier pass could not program
     /// is retried.
     #[inline(never)]
     pub fn update_ce_maps(&self) -> CeMapChanges {
@@ -5796,6 +5800,7 @@ impl LiveEnginePool {
                 crate::pmu_bringup::gv100_ce_cache_address(eng.pci),
                 &key,
                 &engines,
+                unsafe { nv_rs_runtime_gr_reset_busy(eng.pci) },
                 |io: &mut CheckedIo| sample(io) == key,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
@@ -5814,6 +5819,7 @@ impl LiveEnginePool {
                 }
                 nvl::Gv100CeSwitch::BracketFailed { runlist } => (8, runlist),
                 nvl::Gv100CeSwitch::TopologyChanged => (9, 0),
+                nvl::Gv100CeSwitch::Deferred => (10, 0),
             };
             unsafe {
                 nv_rs_bringup_note(
