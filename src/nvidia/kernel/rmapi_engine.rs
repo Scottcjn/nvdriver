@@ -5754,9 +5754,13 @@ impl LiveEnginePool {
     /// torn down; aborted if a preempt times out). Returns every GPU it updated, whether its
     /// map changed and its unconfirmed LCEs, for the CE facts.
     ///
+    /// After the preempts and before the map write, the links are sampled again; if they no
+    /// longer give the key the record was selected for, the switch is abandoned and the next
+    /// pass selects again.
+    ///
     /// The caller must hold `nv_rs_rmapi_node_lock`, which serializes every client runlist
-    /// submit and preempt and the internal scrubber, on every GPU this touches. Run it after
-    /// every training pass, so a map an earlier pass could not program is retried.
+    /// submit and preempt and the internal scrubber, on every GPU this touches. Run it after every training pass, so a map an earlier pass could not program
+    /// is retried.
     #[inline(never)]
     pub fn update_ce_maps(&self) -> CeMapChanges {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
@@ -5775,11 +5779,14 @@ impl LiveEnginePool {
             if !nvl::gv100_ce_autoconfig_applies(&mut io, true) {
                 continue;
             }
-            let key = nvl::Gv100CeTopology::from_live_links(
-                &eng.nvlink_links,
-                |gpu| gpu != eng.gpu_id && live.contains(&gpu),
-                |link| nvl::link_is_active(&mut io, link),
-            );
+            let sample = |io: &mut CheckedIo| {
+                nvl::Gv100CeTopology::from_live_links(
+                    &eng.nvlink_links,
+                    |gpu| gpu != eng.gpu_id && live.contains(&gpu),
+                    |link| nvl::link_is_active(io, link),
+                )
+            };
+            let key = sample(&mut io);
             let engines = nvl::Gv100CeEngines::from_device_info(
                 (0..64u32).map(|i| io.read32(nvl::PTOP_DEVICE_INFO + 4 * i).unwrap_or(u32::MAX)),
             );
@@ -5789,6 +5796,7 @@ impl LiveEnginePool {
                 crate::pmu_bringup::gv100_ce_cache_address(eng.pci),
                 &key,
                 &engines,
+                |io: &mut CheckedIo| sample(io) == key,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
             let (status, detail) = match update.switch {
@@ -5801,6 +5809,11 @@ impl LiveEnginePool {
                     (5, u32::from(unverified) << 16 | u32::from(pulsed))
                 }
                 nvl::Gv100CeSwitch::Untracked => (6, 0),
+                nvl::Gv100CeSwitch::MapUnverified { pulsed, unverified } => {
+                    (7, u32::from(unverified) << 16 | u32::from(pulsed))
+                }
+                nvl::Gv100CeSwitch::BracketFailed { runlist } => (8, runlist),
+                nvl::Gv100CeSwitch::TopologyChanged => (9, 0),
             };
             unsafe {
                 nv_rs_bringup_note(
@@ -5813,6 +5826,10 @@ impl LiveEnginePool {
                 );
                 if status != 0 {
                     nv_rs_bringup_note(eng.pci, NOTE_CE_PEER_DETAIL, detail);
+                }
+                if update.restore != 0 {
+                    // Runlists this switch stopped and could not confirm restarted.
+                    nv_rs_bringup_note(eng.pci, NOTE_CE_PEER_DETAIL, 1 << 31 | update.restore);
                 }
             }
             changes.push(eng.gpu_id, update.changed(), update.unconfirmed);
