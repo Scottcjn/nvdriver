@@ -1460,7 +1460,8 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
 /// read after the CEs are released, or one that still shows any CE bit clear, also fails the
 /// call. When the map already matches but `NV_PMC_ENABLE` shows a CE bit clear (an earlier
 /// attempt wrote the map and then failed this check), the CEs are held, released and verified
-/// again.
+/// again. An all-ones or PRI error read of `NV_PMC_ENABLE` on entry fails the call before any
+/// write, even when the map already matches.
 pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     record: &Gv100CeAutoConfigRecord,
@@ -1479,16 +1480,16 @@ fn reset_and_configure<R: RegisterIo, D: FnMut(u32)>(
 ) -> Result<bool, nv_rs_abi::NvStatus> {
     const INVALID_STATE: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x40);
     let pmc = regs.read32(PMC_ENABLE)?;
+    if is_pri_error(pmc) {
+        // Without NV_PMC_ENABLE the CEs cannot be held in reset, and a PCE written while its
+        // CE runs may not latch (#134); nor can an all-ones word show that every CE runs. Fail
+        // closed before deciding whether a reset is needed.
+        return Err(INVALID_STATE);
+    }
     let changed = !gv100_ce_map_matches(regs, record);
     // A CE an earlier attempt left in reset (its release did not read back) is released and
     // verified again even though that attempt already wrote the map.
     if changed || force || pmc & PMC_ENABLE_ALL_CE != PMC_ENABLE_ALL_CE {
-        if is_pri_error(pmc) {
-            // Without NV_PMC_ENABLE the CEs cannot be held in reset, and a PCE written while
-            // its CE runs may not latch (#134): fail closed rather than write the map
-            // unbracketed.
-            return Err(INVALID_STATE);
-        }
         regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
         let held = regs.read32(PMC_ENABLE);
         if !matches!(held, Ok(v) if !is_pri_error(v) && v & PMC_ENABLE_ALL_CE == 0) {
@@ -3700,6 +3701,32 @@ mod tests {
         io.hw.n = 0;
         let out = reset_and_configure_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13], |_| {});
         assert_eq!((out, io.hw.pmc_writes()), (Ok(false), 0));
+    }
+
+    #[test]
+    fn matching_map_with_an_invalid_pmc_enable_read_fails() {
+        // The map already holds the record and nothing is forced, but NV_PMC_ENABLE reads all
+        // ones: nothing confirms the CEs run, so the call fails before any write and bring-up
+        // caches nothing.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.pmc = u32::MAX;
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {}),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(hw.n, 0);
+        let cache = Gv100CeTopologyCache::new();
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = u32::MAX;
+        assert!(gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).is_err());
+        assert_eq!((hw.n, cache.lookup(ADDR)), (0, None));
+        // A valid word with every CE running still takes the no-reset path.
+        let mut hw = CeHw::sxm2(map_of(13));
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {}),
+            Ok(false)
+        );
+        assert_eq!(hw.pmc_writes(), 0);
     }
 
     #[test]
