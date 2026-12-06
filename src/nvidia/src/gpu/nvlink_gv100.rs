@@ -1454,7 +1454,9 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
 ///
 /// The map is written only once a read of `NV_PMC_ENABLE` shows every CE bit clear. If that
 /// read fails, returns all ones or a PRI error word, or still shows a CE bit, the value read
-/// on entry is written back and the call fails without touching the map. A failed or invalid
+/// on entry is written back and the call fails without touching the map. The map must then
+/// read back as `record` (after one rewrite at most) before the CEs are released; if it does
+/// not, the value read on entry is written back and the call fails. A failed or invalid
 /// read after the CEs are released, or one that still shows any CE bit clear, also fails the
 /// call. When the map already matches but `NV_PMC_ENABLE` shows a CE bit clear (an earlier
 /// attempt wrote the map and then failed this check), the CEs are held, released and verified
@@ -1494,7 +1496,14 @@ fn reset_and_configure<R: RegisterIo, D: FnMut(u32)>(
             return Err(INVALID_STATE);
         }
         delay_us(20);
-        let _ = write_gv100_ce_map(regs, record);
+        // The CEs come out of reset only onto the record: a map that does not read back
+        // (twice) may be a mix no record describes, so the enables go back as they were.
+        let held_map =
+            |regs: &mut R| write_gv100_ce_map(regs, record) && gv100_ce_map_matches(regs, record);
+        if !(held_map(regs) || held_map(regs)) {
+            let _ = regs.write32(PMC_ENABLE, pmc);
+            return Err(INVALID_STATE);
+        }
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
         let released = regs.read32(PMC_ENABLE)?;
         if is_pri_error(released) || released & PMC_ENABLE_ALL_CE != PMC_ENABLE_ALL_CE {
@@ -2959,6 +2968,49 @@ mod tests {
         // Another GPU's entry does not leak.
         assert_eq!(gv100_ce_bringup_choice(&cache, Some(ADDR + 1)).index(), 0);
         assert_eq!(gv100_ce_bringup_choice(&cache, None).index(), 0);
+    }
+
+    #[test]
+    fn bringup_fails_when_the_map_does_not_read_back() {
+        // Record 13 left by a previous load, record 0 to program, and the PCE 2 write fails
+        // every time: the CEs must not come out of reset onto that mix, and nothing is cached.
+        let cache = Gv100CeTopologyCache::new();
+        let mut io = faulty(map_of(13), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        let out = gv100_ce_bringup(&mut io, &cache, Some(ADDR), true, true, |_| {});
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(cache.lookup(ADDR), None, "not cached");
+        assert!(
+            !record_0_or_13(&io.hw.map),
+            "the mix stays visible to nobody"
+        );
+        assert_eq!(io.hw.pmc, PMC_RUNNING, "CE enables as they were");
+        // Every map write ran with the CEs held, and none after the release.
+        let release = io
+            .hw
+            .writes()
+            .iter()
+            .rposition(|&(off, v, _)| off == PMC_ENABLE && v & PMC_ENABLE_ALL_CE != 0);
+        let last_map = io
+            .hw
+            .writes()
+            .iter()
+            .rposition(|&(off, _, _)| map_slot(off).is_some());
+        assert!(last_map < release);
+        // One failed write: the rewrite while still held lands, bring-up goes on.
+        let cache = Gv100CeTopologyCache::new();
+        let mut io = faulty(map_of(13), Fault::FirstWriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        let out = gv100_ce_bringup(&mut io, &cache, Some(ADDR), true, true, |_| {});
+        assert!(
+            matches!(out, Ok(Gv100CeBringup::AutoConfig { changed: true, .. })),
+            "{out:?}"
+        );
+        assert_eq!(io.hw.map, map_of(0));
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+    }
+
+    fn record_0_or_13(map: &[u32; GV100_CE_MAP_WORDS]) -> bool {
+        GV100_CE_AUTOCONFIG[0].is_programmed_in(map)
+            || GV100_CE_AUTOCONFIG[13].is_programmed_in(map)
     }
 
     #[test]
