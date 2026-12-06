@@ -280,11 +280,14 @@ const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 /// #500 phase 2, per GPU and training pass: bits `[7:0]` the selected record, `[15:8]` the
 /// record the cache matched (0xff none), `[23:16]` 0 unchanged / 1 switched / 2 preempt
 /// timeout / 3 no reset bit / 4 unreadable / 5 map written but a pulse unconfirmed (the
-/// next pass repeats the pulse) / 6 not switched because the unconfirmed set could not be
-/// kept, bit 24 whether the key matched a record exactly.
+/// next pass repeats the pulse) / 6 not switched because the GPU has no cache slots /
+/// 7 map neither switched nor restored, mixed LCEs hidden / 8 a scheduler-disable or preempt
+/// write failed / 9 links changed after the preempts / 10 deferred, GR reset running /
+/// 11 map not switched, entry map restored; bit 24 whether the key matched a record exactly.
 const NOTE_CE_PEER_UPDATE: u32 = 0x4345_0002;
-/// Follows a non-zero status: the pulsed-LCE mask, the stuck runlist, the LCE without a
-/// reset bit, or (status 5) unconfirmed LCEs `[31:16]` and pulsed LCEs `[15:0]`.
+/// Follows a non-zero status: the pulsed-LCE mask, the stuck or failed runlist, the LCE
+/// without a reset bit, or (status 5, 7, 11) unconfirmed LCEs `[31:16]` and pulsed LCEs
+/// `[15:0]`. With bit 31 set: runlists still to be scheduled again (`[30:0]`).
 const NOTE_CE_PEER_DETAIL: u32 = 0x4345_0003;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 
@@ -5820,6 +5823,9 @@ impl LiveEnginePool {
                 nvl::Gv100CeSwitch::BracketFailed { runlist } => (8, runlist),
                 nvl::Gv100CeSwitch::TopologyChanged => (9, 0),
                 nvl::Gv100CeSwitch::Deferred => (10, 0),
+                nvl::Gv100CeSwitch::MapRestored { pulsed, unverified } => {
+                    (11, u32::from(unverified) << 16 | u32::from(pulsed))
+                }
             };
             unsafe {
                 nv_rs_bringup_note(

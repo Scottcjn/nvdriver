@@ -3227,11 +3227,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         choice,
                                         cached,
                                         changed,
+                                        stored,
                                     }) => {
+                                        // Bit 1: the topology cache had no slot for the key.
                                         io.parts.notes.note(
                                             NOTE_CE_BRINGUP,
                                             (choice.index() as u32) << 8
                                                 | cached.map_or(0xff, |c| c as u32) << 16
+                                                | u32::from(!stored) << 1
                                                 | u32::from(changed),
                                         );
                                     }
@@ -3747,7 +3750,8 @@ fn log_hbm_outcome(
     }
 }
 
-/// Bring-up note for the #500 phase-1 CE map: bits `[7:0]` 1 when the map changed, `[15:8]`
+/// Bring-up note for the #500 phase-1 CE map: bit 0 set when the map changed, bit 1 when the
+/// topology cache had no slot for the record's key, `[15:8]`
 /// the auto-config record, `[23:16]` the record the cache matched (0xff none, or 0xff with
 /// record bits 0 for the fused-off record-0 path).
 const NOTE_CE_BRINGUP: u32 = 0x4345_0001;
