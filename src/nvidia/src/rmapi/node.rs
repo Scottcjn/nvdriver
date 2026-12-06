@@ -6249,13 +6249,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// After a GV100 bring-up (#500 phase 1) of `gpu_id` at PCI `address`: brings its CE facts
-    /// in line with the unconfirmed set `cache` now holds for it, whether or not a phase-2
-    /// pass follows for the GPU.
+    /// After a GV100 bring-up (#500 phase 1) of `gpu_id` at PCI `address`: re-reads its CE
+    /// facts, with the unconfirmed set `cache` now holds for it hidden, whether or not a
+    /// phase-2 pass follows for the GPU.
     ///
-    /// The bring-up clears the set once its CE reset reads back, and only phase 2 updates the
-    /// facts otherwise; a GPU that phase 2 then skips (not NVLink-ready) would keep hiding the
-    /// LCEs. Nothing is read when the facts already match the cache.
+    /// Phase 1 may have programmed a different record than the facts hold (a phase-2 switch the
+    /// cache could not store, then a bring-up with no trained link), and the bring-up clears
+    /// the unconfirmed set once its CE reset reads back; a GPU that phase 2 then skips would
+    /// keep the stale facts. So a GV100's loaded facts are always re-read here. Facts not
+    /// loaded yet are left for the first attach, which reads the registers itself. Other
+    /// chips only follow the cache's set (always empty for them).
     pub fn gpu_ce_after_bringup(
         &mut self,
         gpu_id: u32,
@@ -6264,7 +6267,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         read: impl FnOnce() -> Option<[u32; kernel_ce::REGISTERS.len()]>,
     ) {
         let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));
-        self.gpu_ce_map_pass(gpu_id, false, unconfirmed, read);
+        let gv100 = self
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|facts| facts.arch()[0] == 0x140);
+        self.gpu_ce_map_pass(gpu_id, gv100, unconfirmed, read);
     }
 
     /// A file of the device node was released. With the last one the GPU is detached and

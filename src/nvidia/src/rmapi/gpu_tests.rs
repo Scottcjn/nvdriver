@@ -18081,6 +18081,45 @@ fn gv100_unconfirmed_lce_is_hidden_from_the_first_attach() {
 }
 
 #[test]
+fn gv100_bringup_refreshes_ce_facts_for_the_map_it_programmed() {
+    use crate::gpu::nvlink_gv100::{Gv100CeTopologyCache, GV100_CE_AUTOCONFIG};
+    const ADDR: u32 = 0x00b3_0000;
+    // A phase-2 switch to record 5 was never cached (no free slot); the facts hold record 5.
+    let cache = Gv100CeTopologyCache::new();
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
+        .unwrap();
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // The GPU is activated again; phase 1 programs record 0 and no pulse is unconfirmed.
+    // The facts must follow the hardware, not keep record 5.
+    let record_0 = GV100_CE_AUTOCONFIG[0].map_words();
+    node.gpu_ce_after_bringup(0xb300, &cache, Some(ADDR), || Some(record_0));
+    let mut want = Box::new(Node::new());
+    want.gpus.add(v100(0)).unwrap();
+    want.gpu_open(0).unwrap();
+    want.gpu_attach_registers(0, &gv100_attach_values(record_0))
+        .unwrap();
+    assert_ne!(
+        offered_lces(&want),
+        Some(0x1f),
+        "record 0 offers other LCEs"
+    );
+    assert_eq!(offered_lces(&node), offered_lces(&want));
+    // Facts not loaded yet stay so: the first attach reads the registers itself.
+    let mut fresh = Box::new(Node::new());
+    fresh.gpus.add(v100(0)).unwrap();
+    let mut read = false;
+    fresh.gpu_ce_after_bringup(0xb300, &cache, Some(ADDR), || {
+        read = true;
+        Some(record_0)
+    });
+    assert!(!read);
+    assert_eq!(fresh.gpus.facts(0xb300).unwrap().ce, CeState::NotLoaded);
+}
+
+#[test]
 fn gv100_bringup_that_confirms_the_ce_reset_offers_the_lce_again() {
     use crate::gpu::nvlink_gv100::Gv100CeTopologyCache;
     const ADDR: u32 = 0x00b3_0000;
