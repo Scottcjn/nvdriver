@@ -1900,7 +1900,7 @@ pub(crate) unsafe fn activate_runtime(
             // be given an LCE without PCEs; so does a GPU whose last re-read failed or whose
             // unconfirmed LCEs changed (no runlist is touched for that).
             nv_rs_rmapi_node_lock();
-            let ce_changes = engines.update_ce_maps();
+            let ce_changes = engines.update_ce_maps(None);
             for &(gid, changed, unconfirmed) in ce_changes.ids() {
                 node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
             }
@@ -4576,8 +4576,44 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                ce_retry_on_open(&mut *node, minor);
+                0
+            }
             Err(error) => error,
+        }
+    }
+}
+
+/// #500: an open of an already started GV100 retries what an earlier CE map pass left
+/// pending, so a hidden LCE or unknown CE facts do not have to wait for another GPU's
+/// activation: the facts are re-read if needed, and only if the cache still holds an
+/// unconfirmed pulse or a pending runlist restore, a phase-2 pass for this GPU alone runs.
+/// The caller holds the node lock, which serializes the GPU's runlist submits and preempts
+/// and every GR reset request, as [`crate::rmapi_engine::LiveEnginePool::update_ce_maps`]
+/// requires. Nothing runs for a GPU that is not started.
+///
+/// # Safety
+/// The caller holds the node lock; `node` is the live node.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn ce_retry_on_open(node: &mut Node, minor: u32) {
+    unsafe {
+        let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor) else {
+            return;
+        };
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        let Some(pci) = engines.by_gpu(gpu_id).map(|eng| eng.pci) else {
+            return;
+        };
+        let cache = &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE;
+        let address = crate::pmu_bringup::gv100_ce_cache_address(pci);
+        if !node.gpu_ce_open_retry(minor, cache, address, || engines.read_ce_map(gpu_id)) {
+            return;
+        }
+        let ce_changes = engines.update_ce_maps(Some(gpu_id));
+        for &(gid, changed, unconfirmed) in ce_changes.ids() {
+            node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
         }
     }
 }

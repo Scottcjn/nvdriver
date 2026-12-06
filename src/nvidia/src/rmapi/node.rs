@@ -6274,6 +6274,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpu_ce_map_pass(gpu_id, gv100, unconfirmed, read);
     }
 
+    /// On an open of the device node `minor` of a GV100 whose CE facts are loaded (a GPU
+    /// already started): the fact-only part of retrying what an earlier CE map pass left
+    /// pending, without waiting for another activation. Re-reads the facts if an earlier
+    /// re-read failed or the unconfirmed set `cache` holds for `address` differs from the one
+    /// they hide ([`Self::gpu_ce_map_pass`] with no map change); touches no runlist.
+    ///
+    /// Returns whether `cache` still holds an unconfirmed pulse or a pending runlist restore
+    /// for the GPU: those need a phase-2 pass, which the caller may run only under the lock
+    /// that serializes the GPU's runlist submits and preempts.
+    pub fn gpu_ce_open_retry(
+        &mut self,
+        minor: u32,
+        cache: &crate::gpu::nvlink_gv100::Gv100CeTopologyCache,
+        address: Option<u32>,
+        read: impl FnOnce() -> Option<[u32; kernel_ce::REGISTERS.len()]>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        let loaded_gv100 = self.gpus.facts(gpu_id).is_some_and(|facts| {
+            facts.arch()[0] == 0x140 && !matches!(facts.ce, CeState::NotLoaded)
+        });
+        if !loaded_gv100 {
+            return false;
+        }
+        let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));
+        self.gpu_ce_map_pass(gpu_id, false, unconfirmed, read);
+        address.is_some_and(|a| unconfirmed != 0 || cache.pending_restore(a) != 0)
+    }
+
     /// A file of the device node was released. With the last one the GPU is detached and
     /// every device bound to it is freed, whichever client owns it (the public
     /// `RmShutdownAdapter` deletes the devices of all clients before detaching the GPU).

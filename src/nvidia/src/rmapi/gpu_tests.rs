@@ -18120,6 +18120,41 @@ fn gv100_bringup_refreshes_ce_facts_for_the_map_it_programmed() {
 }
 
 #[test]
+fn gv100_open_of_a_started_gpu_retries_a_failed_fact_reread() {
+    use crate::gpu::nvlink_gv100::Gv100CeTopologyCache;
+    const ADDR: u32 = 0x00b3_0000;
+    let cache = Gv100CeTopologyCache::new();
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    // Before the first attach nothing is read: the attach reads the registers itself.
+    node.gpu_open(0).unwrap();
+    let mut read = false;
+    assert!(!node.gpu_ce_open_retry(0, &cache, Some(ADDR), || {
+        read = true;
+        None
+    }));
+    assert!(!read);
+    node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
+        .unwrap();
+    // A phase-2 pass changed the map and its re-read failed: the facts are unknown.
+    node.gpu_ce_map_pass(0xb300, true, 0, || None);
+    assert_eq!(offered_lces(&node), None);
+    // A later open of the started GPU re-reads them; nothing else is pending.
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpu_ce_open_retry(0, &cache, Some(ADDR), || Some(GV100_RECORD_5)));
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // An unconfirmed pulse is reported for a runlist-locked retry, and stays hidden.
+    assert!(cache.set_unconfirmed_lces(ADDR, 1 << 2));
+    assert!(node.gpu_ce_open_retry(0, &cache, Some(ADDR), || Some(GV100_RECORD_5)));
+    assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
+    // So is a pending runlist restore.
+    cache.set_unconfirmed_lces(ADDR, 0);
+    assert!(cache.set_pending_restore(ADDR, 1 << 6));
+    assert!(node.gpu_ce_open_retry(0, &cache, Some(ADDR), || Some(GV100_RECORD_5)));
+    assert_eq!(offered_lces(&node), Some(0x1f));
+}
+
+#[test]
 fn gv100_bringup_that_confirms_the_ce_reset_offers_the_lce_again() {
     use crate::gpu::nvlink_gv100::Gv100CeTopologyCache;
     const ADDR: u32 = 0x00b3_0000;

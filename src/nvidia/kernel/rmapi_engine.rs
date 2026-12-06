@@ -5753,7 +5753,7 @@ impl LiveEnginePool {
     /// switches the live map to it only when it differs or an earlier pulse is unconfirmed
     /// ([`nv_rs_core::gpu::nvlink_gv100::switch_gv100_ce_pce2lce`]: runlists preempted, never
     /// torn down; aborted if a preempt times out). Returns every GPU it updated, whether its
-    /// map changed and its unconfirmed LCEs, for the CE facts.
+    /// map changed and its unconfirmed LCEs, for the CE facts. With `only`, just that GPU.
     ///
     /// After the preempts and before the map write, the links are sampled again; if they no
     /// longer give the key the record was selected for, the switch is abandoned and the next
@@ -5766,7 +5766,7 @@ impl LiveEnginePool {
     /// touches. Run it after every training pass, so a map an earlier pass could not program
     /// is retried.
     #[inline(never)]
-    pub fn update_ce_maps(&self) -> CeMapChanges {
+    pub fn update_ce_maps(&self, only: Option<u32>) -> CeMapChanges {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         let mut changes = CeMapChanges::default();
         let mut live = [0u32; MAX_LIVE_GPUS];
@@ -5776,7 +5776,7 @@ impl LiveEnginePool {
             }
         }
         for eng in self.engines.iter() {
-            if !(eng.active && eng.nvlink_ready) {
+            if !(eng.active && eng.nvlink_ready) || only.is_some_and(|gpu| gpu != eng.gpu_id) {
                 continue;
             }
             let mut io = CheckedIo(eng.pci);
