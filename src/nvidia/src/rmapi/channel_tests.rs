@@ -636,6 +636,10 @@ impl World {
         let mut node = Box::new(Node::new());
         node.gpus.add(v100()).unwrap();
         node.gpu_open(0).unwrap();
+        // The attach that reads the PCE-LCE registers: every LCE has a PCE, so every copy
+        // engine keeps its class (an unread map would offer none, #500).
+        node.gpus.facts_mut(GPU).unwrap().ce =
+            gpu::CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
         let mut world = Self {
             node,
             engine: RecordingEngine::default(),
@@ -1819,6 +1823,54 @@ fn engine_objects_fix_the_runlist() {
             .group(world.client, COPY_TSG)
             .unwrap()
             .runlist_assigned
+    );
+}
+
+#[test]
+fn copy_objects_are_refused_while_gv100_ce_facts_are_unknown() {
+    use crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG;
+    let record_0 = GV100_CE_AUTOCONFIG[0].map_words();
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    world.engine.take();
+    // A map change left LCE 1's pulse unconfirmed, and the re-read of the facts then failed:
+    // they are unknown, so no copy engine may be handed out, LCE 1 least of all.
+    world
+        .node
+        .gpu_ce_map_pass(GPU, true, 1 << 1, || Some(record_0));
+    world.node.gpu_ce_map_pass(GPU, true, 1 << 1, || None);
+    assert_eq!(
+        world.node.gpus.facts(GPU).unwrap().ce,
+        gpu::CeState::Unknown
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        status::INVALID_CLASS.0
+    );
+    assert!(world.engine.take().is_empty(), "nothing reached the engine");
+    // Other engines are not affected.
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    // A re-read that succeeds with LCE 1 confirmed offers it again.
+    world.node.gpu_ce_map_pass(GPU, false, 0, || Some(record_0));
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
     );
 }
 

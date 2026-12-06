@@ -3087,6 +3087,20 @@ impl GpuFacts {
             CeState::NotLoaded | CeState::Unknown => Stage::Swept(fuse),
         })
     }
+    /// The class database an engine object allocation checks: [`Self::class_stage`], except
+    /// that a GV100 whose copy-engine facts are unknown (the PCE-LCE registers could not be
+    /// read, at attach or on a re-read after a bring-up or map change) offers no copy-engine
+    /// class. Which LCEs have PCEs is then not known, so none is handed out; other engines
+    /// are unaffected.
+    pub fn alloc_stage(&self) -> Option<Stage> {
+        let stage = self.class_stage()?;
+        Some(match stage {
+            Stage::Swept(fuse) if self.ce == CeState::Unknown && self.is_gv100() => {
+                Stage::Loaded(fuse, u32::MAX)
+            }
+            stage => stage,
+        })
+    }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
     /// registers were not read. Maxwell/Pascal fall back to `Stage::Swept(fuse)`.
     pub fn engine_stage(&self) -> Option<Stage> {
@@ -8267,7 +8281,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some((arch, stage)) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage().map(|s| (facts.arch(), s)))
+            .and_then(|facts| facts.alloc_stage().map(|s| (facts.arch(), s)))
         else {
             return status::NOT_SUPPORTED;
         };
