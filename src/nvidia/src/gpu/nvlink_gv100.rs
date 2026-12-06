@@ -3988,6 +3988,58 @@ mod tests {
     }
 
     #[test]
+    fn pending_restore_is_never_written_from_an_unreadable_register() {
+        // A restore is pending and PFIFO_SCHED_DISABLE cannot be read: there is no value to
+        // clear the bits from, so nothing at all is written and the restore stays pending.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.sched = 1 << 3 | 1 << 6;
+        let mut io = FailingRead::new(hw, PFIFO_SCHED_DISABLE, 0, false);
+        let mut restore = 1 << 6;
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            0,
+            &mut restore,
+            &v100_engines(),
+            |_| true,
+            |_| {},
+        );
+        assert_eq!((out, io.hw.n), (Gv100CeSwitch::Unreadable, 0));
+        assert_eq!(restore, 1 << 6);
+        assert_eq!(io.hw.sched, 1 << 3 | 1 << 6);
+    }
+
+    #[test]
+    fn runlist_disabled_on_entry_stays_disabled() {
+        // Runlist 6 (CE2) is one the switch stops, but someone else had already disabled it:
+        // the switch preempts it and leaves its bit set afterwards.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 6;
+        let out = switch(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            0,
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(matches!(out, Gv100CeSwitch::Switched { .. }), "{out:?}");
+        assert_eq!(hw.sched, 1 << 6);
+        // Also when the switch aborts.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 6;
+        hw.stuck = 1 << 7;
+        let out = switch(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            0,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(out, Gv100CeSwitch::PreemptTimeout { runlist: 7 });
+        assert_eq!(hw.sched, 1 << 6);
+    }
+
+    #[test]
     fn links_that_change_after_the_preempts_abandon_the_switch() {
         let cache = Gv100CeTopologyCache::new();
         cache.store(ADDR, &Gv100CeTopology::EMPTY);
