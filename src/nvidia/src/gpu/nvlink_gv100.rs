@@ -4501,6 +4501,41 @@ mod tests {
         assert_eq!(hw.map, map_of(0));
         assert_eq!(cache.lookup(ADDR), None);
         assert_eq!(update.unconfirmed, 0);
+        // The map already holds the selected record: still not Unchanged, because the key
+        // cannot be cached for it.
+        let update = peer(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &Gv100CeTopology::EMPTY,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Untracked, 0));
+        assert_eq!(cache.lookup(ADDR), None);
+    }
+
+    #[test]
+    fn lces_not_held_alike_covers_the_readback() {
+        let (five, six) = (map_of(5), map_of(6));
+        // Without a readback: every LCE records 5 and 6 assign differently (0, 1, 4, 5).
+        assert_eq!(lces_not_held_alike(&five, &six, None), 0b11_0011);
+        assert_eq!(lces_not_held_alike(&five, &five, None), 0);
+        // The hardware moved PCE 0 from LCE 2 to LCE 3, which neither map does: LCEs 2 and 3
+        // are hidden although the entry map and the target agree on them.
+        let mut odd = five;
+        odd[0] = 3;
+        assert_eq!(lces_not_held_alike(&five, &six, Some(&odd)), 0b11_1111);
+        assert_eq!(lces_not_held_alike(&five, &five, Some(&odd)), 0b1100);
+        // A GRCE that lost its shared bit is hidden even with every PCE alike.
+        let thirteen = map_of(13);
+        let mut grce = thirteen;
+        grce[9] &= !CE_GRCE_SHARED;
+        assert_eq!(lces_not_held_alike(&thirteen, &thirteen, Some(&grce)), 1);
+        // Only the LCE nibble of a PCE word counts.
+        let mut high = five;
+        high[0] |= 0x100;
+        assert_eq!(lces_not_held_alike(&five, &five, Some(&high)), 0);
     }
 
     #[test]
