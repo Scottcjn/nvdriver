@@ -959,13 +959,39 @@ pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5]
 pub const NV_FUSE_OPT_NVLINK_DISABLE: u32 = 0x0002_1400;
 pub const GV100_ALL_NVLINKS_MASK: u32 = 0x3f;
 
-/// Returns `true` when all 6 GV100 NVLink links are fused off (`NV_FUSE_OPT_NVLINK_DISABLE`).
+/// Returns `true` when all 6 GV100 NVLink links are fused off (`NV_FUSE_OPT_NVLINK_DISABLE`),
+/// and also when that read fails or comes back as a PRI error word. Prebond and phase 2
+/// treat that as fused off and write nothing. Phase 1 ([`gv100_ce_bringup`]) reads the fuse
+/// once itself and fails the CE step instead of programming record 0.
 #[inline]
 pub fn nvlink_is_fused_off<R: RegisterIo>(regs: &mut R) -> bool {
     let fuse = regs
         .read32(NV_FUSE_OPT_NVLINK_DISABLE)
         .unwrap_or(GV100_ALL_NVLINKS_MASK);
     (fuse & GV100_ALL_NVLINKS_MASK) == GV100_ALL_NVLINKS_MASK
+}
+
+/// One read of `NV_FUSE_OPT_NVLINK_DISABLE` for the phase-1 decision.
+enum NvlinkFuse {
+    /// Bits `[5:0]` are all set, and the word is not a PRI error.
+    AllDisabled,
+    /// The word was read and at least one link is not fused off.
+    Partial,
+    /// The read failed, or the word is all ones or a `0xbad` PRI error.
+    Unreadable,
+}
+
+fn read_nvlink_fuse<R: RegisterIo>(regs: &mut R) -> NvlinkFuse {
+    match regs.read32(NV_FUSE_OPT_NVLINK_DISABLE) {
+        Ok(fuse) if !is_pri_error(fuse) => {
+            if (fuse & GV100_ALL_NVLINKS_MASK) == GV100_ALL_NVLINKS_MASK {
+                NvlinkFuse::AllDisabled
+            } else {
+                NvlinkFuse::Partial
+            }
+        }
+        _ => NvlinkFuse::Unreadable,
+    }
 }
 
 /// The topology key `_nv039739rm` (580.178.04, KernelCE HAL +0x178) builds for one GPU and
@@ -1421,10 +1447,29 @@ pub const fn is_gv100_boot0(boot0: u32) -> bool {
     boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x140
 }
 
+/// What [`prebond_gv100_ce_pce2lce`] did to the CE map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gv100CePrebond {
+    /// The map was not written.
+    NotWritten,
+    /// Every map word was written.
+    Wrote,
+    /// A map write was attempted and at least one failed. Earlier words may have landed.
+    WriteFailed,
+}
+
+impl Gv100CePrebond {
+    /// Whether this call wrote the map or tried to.
+    pub const fn attempted(self) -> bool {
+        matches!(self, Self::Wrote | Self::WriteFailed)
+    }
+}
+
 /// Before the first engine reset of a bring-up: if CE0..CE8 are still disabled in
 /// `NV_PMC_ENABLE` (as stock `nvidia.ko` leaves them on unload) and NVLink is present, writes
 /// `record` (the bring-up record, [`gv100_ce_bringup_choice`]) so the CEs come out of reset
-/// with it. Returns `true` when it wrote the map.
+/// with it. [`Gv100CePrebond::NotWritten`] when it did not try; [`Gv100CePrebond::Wrote`] when
+/// every map write succeeded; [`Gv100CePrebond::WriteFailed`] when one did not.
 ///
 /// A PCE that was unassigned (`0xf`) only latches a new LCE while its CE is in reset (#134).
 /// After stock the hardware usually already holds the bring-up record (stock leaves record 0
@@ -1432,22 +1477,43 @@ pub const fn is_gv100_boot0(boot0: u32) -> bool {
 pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
     regs: &mut R,
     record: &Gv100CeAutoConfigRecord,
-) -> bool {
+) -> Gv100CePrebond {
     if rd(regs, 0) != PMC_BOOT_0_GV100 {
-        return false;
+        return Gv100CePrebond::NotWritten;
     }
     let pmc = rd(regs, PMC_ENABLE);
     if pmc == u32::MAX || pmc & PMC_ENABLE_ALL_CE != 0 {
-        return false;
+        return Gv100CePrebond::NotWritten;
     }
     if !has_nvlink_ioctrl(regs) || nvlink_is_fused_off(regs) {
-        return false;
+        return Gv100CePrebond::NotWritten;
     }
     if gv100_ce_map_matches(regs, record) {
-        return false;
+        return Gv100CePrebond::NotWritten;
     }
-    let _ = write_gv100_ce_map(regs, record);
-    true
+    if write_gv100_ce_map(regs, record) {
+        Gv100CePrebond::Wrote
+    } else {
+        Gv100CePrebond::WriteFailed
+    }
+}
+
+/// After bring-up returned [`Gv100CeBringup::Skipped`]: if prebond wrote or tried to write
+/// `record`, the hardware map must still read back as that record. The skipped path does not
+/// rewrite it. [`Gv100CePrebond::NotWritten`] reads nothing and succeeds. Never writes.
+pub fn gv100_ce_skipped_after_prebond<R: RegisterIo>(
+    regs: &mut R,
+    prebond: Gv100CePrebond,
+    record: &Gv100CeAutoConfigRecord,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    if !prebond.attempted() {
+        return Ok(());
+    }
+    if gv100_ce_map_matches(regs, record) {
+        Ok(())
+    } else {
+        Err(nv_rs_abi::NvStatus(0x40))
+    }
 }
 
 /// Programs `record` like [`configure_gv100_ce_record`]. When the hardware map differs, it
@@ -1940,29 +2006,40 @@ pub fn gv100_ce_bringup<R: RegisterIo, D: FnMut(u32)>(
     if !is_gv100_boot0(rd(regs, 0)) {
         return Ok(Gv100CeBringup::Skipped);
     }
-    if gv100_ce_autoconfig_applies(regs, nvlink_enabled) {
-        let cached = address.and_then(|a| cache.lookup(a));
-        let choice = gv100_ce_autoconfig_select(cached.as_ref(), &Gv100CeTopology::EMPTY);
-        let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));
-        let changed = reset_and_configure(regs, choice.record(), unconfirmed != 0, delay_us)?;
-        let mut stored = false;
-        if let Some(a) = address {
-            cache.clear_unconfirmed_lces(a);
-            stored = cache.store_record(a, choice.record());
+    // No auto-config and no fused-off record-0 path: nothing reads the fuse.
+    let autoconfig_possible = nvlink_enabled && has_nvlink_ioctrl(regs);
+    if !autoconfig_possible && !nvlink_ready {
+        return Ok(Gv100CeBringup::Skipped);
+    }
+    // One fuse read decides the phase-1 path. A failed or PRI read is not "all links off":
+    // record 0 is not programmed, and the CE step fails instead of reporting success.
+    match read_nvlink_fuse(regs) {
+        NvlinkFuse::Unreadable => Err(nv_rs_abi::NvStatus(0x40)),
+        NvlinkFuse::AllDisabled if !nvlink_ready => Ok(Gv100CeBringup::Skipped),
+        NvlinkFuse::AllDisabled => {
+            let changed =
+                reset_and_configure_gv100_ce_pce2lce(regs, &GV100_CE_AUTOCONFIG[0], delay_us)?;
+            Ok(Gv100CeBringup::FusedOff { changed })
         }
-        return Ok(Gv100CeBringup::AutoConfig {
-            choice,
-            cached: cached.as_ref().and_then(gv100_ce_autoconfig_match),
-            changed,
-            stored,
-        });
+        NvlinkFuse::Partial if !autoconfig_possible => Ok(Gv100CeBringup::Skipped),
+        NvlinkFuse::Partial => {
+            let cached = address.and_then(|a| cache.lookup(a));
+            let choice = gv100_ce_autoconfig_select(cached.as_ref(), &Gv100CeTopology::EMPTY);
+            let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));
+            let changed = reset_and_configure(regs, choice.record(), unconfirmed != 0, delay_us)?;
+            let mut stored = false;
+            if let Some(a) = address {
+                cache.clear_unconfirmed_lces(a);
+                stored = cache.store_record(a, choice.record());
+            }
+            Ok(Gv100CeBringup::AutoConfig {
+                choice,
+                cached: cached.as_ref().and_then(gv100_ce_autoconfig_match),
+                changed,
+                stored,
+            })
+        }
     }
-    if nvlink_ready && nvlink_is_fused_off(regs) {
-        let changed =
-            reset_and_configure_gv100_ce_pce2lce(regs, &GV100_CE_AUTOCONFIG[0], delay_us)?;
-        return Ok(Gv100CeBringup::FusedOff { changed });
-    }
-    Ok(Gv100CeBringup::Skipped)
 }
 
 /// `NV_PTOP_DEVICE_INFO(0..64)`.
@@ -3102,13 +3179,22 @@ mod tests {
         // bring-up record is record 0 too, so nothing is written (master wrote the NVLink map).
         let mut hw = CeHw::sxm2(map_of(0));
         hw.pmc = 0x4200_1120;
-        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[0]));
+        assert_eq!(
+            prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[0]),
+            Gv100CePrebond::NotWritten
+        );
         assert_eq!(hw.n, 0);
         // A cached mesh record is bonded while the CEs are still disabled.
-        assert!(prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        assert_eq!(
+            prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]),
+            Gv100CePrebond::Wrote
+        );
         assert_eq!(hw.map, map_of(13));
         assert_eq!(hw.pmc, 0x4200_1120);
-        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        assert_eq!(
+            prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]),
+            Gv100CePrebond::NotWritten
+        );
         // The level-3 engine reset then starts every CE, and the later bring-up configure
         // needs no CE reset.
         let mut running = CeHw::sxm2(hw.map);
@@ -3131,8 +3217,126 @@ mod tests {
         assert_eq!(hw.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
         // CEs running: never touch the map here.
         let mut hw = CeHw::sxm2(map_of(0));
-        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        assert_eq!(
+            prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]),
+            Gv100CePrebond::NotWritten
+        );
         assert_eq!(hw.n, 0);
+    }
+
+    /// A fuse that cannot be read is not "every link fused off". Programming record 0
+    /// and returning `Ok(FusedOff)` would leave LCEs 4–7 off for the session.
+    #[test]
+    fn bringup_does_not_treat_an_unreadable_fuse_as_fused_off() {
+        let cache = Gv100CeTopologyCache::new();
+        for fuse in [u32::MAX, 0xbad0_003f] {
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.fuse = fuse;
+            let writes = hw.n;
+            let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {});
+            assert!(out.is_err(), "fuse {fuse:#x} -> {out:?}");
+            assert_eq!(hw.map, map_of(13), "fuse {fuse:#x} programmed the map");
+            assert_eq!(hw.n, writes, "fuse {fuse:#x} wrote something");
+            assert_eq!(cache.lookup(ADDR), None);
+        }
+        struct FuseFails(CeHw);
+        impl RegisterIo for FuseFails {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_FUSE_OPT_NVLINK_DISABLE {
+                    return Err(NvStatus(0x25));
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
+            }
+        }
+        let mut hw = FuseFails(CeHw::sxm2(map_of(13)));
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {});
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(hw.0.map, map_of(13));
+        assert_eq!(hw.0.map_writes().count(), 0);
+        assert_eq!(cache.lookup(ADDR), None);
+        // A real all-disabled mask still takes the fused-off path, and a partial mask
+        // still auto-configures.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.fuse = GV100_ALL_NVLINKS_MASK;
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert_eq!(out, Gv100CeBringup::FusedOff { changed: false });
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.fuse = 1;
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert!(matches!(out, Gv100CeBringup::AutoConfig { .. }), "{out:?}");
+    }
+
+    /// A prebond that wrote or tried to write, followed by a skipped bring-up, is checked
+    /// by reading the map back. The check never writes. A prebond that did not write is
+    /// left alone, including not reading the map.
+    #[test]
+    fn skipped_bringup_verifies_a_prebond_that_tried_to_write() {
+        let cache = Gv100CeTopologyCache::new();
+        let mut io = faulty(map_of(0), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        io.hw.pmc = 0x4200_1120;
+        let outcome = prebond_gv100_ce_pce2lce(&mut io, &GV100_CE_AUTOCONFIG[13]);
+        assert_eq!(outcome, Gv100CePrebond::WriteFailed);
+        assert!(!GV100_CE_AUTOCONFIG[13].is_programmed_in(&io.hw.map));
+        io.hw.boot0 = u32::MAX;
+        assert_eq!(
+            gv100_ce_bringup(&mut io, &cache, Some(ADDR), true, true, |_| {}),
+            Ok(Gv100CeBringup::Skipped)
+        );
+        let writes = io.hw.n;
+        let record = gv100_ce_bringup_choice(&cache, Some(ADDR)).record();
+        assert_eq!(
+            gv100_ce_skipped_after_prebond(&mut io, outcome, record),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(io.hw.n, writes, "the check does not write the map");
+
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = 0x4200_1120;
+        let outcome = prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]);
+        assert_eq!(outcome, Gv100CePrebond::Wrote);
+        assert!(GV100_CE_AUTOCONFIG[13].is_programmed_in(&hw.map));
+        hw.boot0 = u32::MAX;
+        assert_eq!(
+            gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}),
+            Ok(Gv100CeBringup::Skipped)
+        );
+        let writes = hw.n;
+        assert_eq!(
+            gv100_ce_skipped_after_prebond(&mut hw, outcome, &GV100_CE_AUTOCONFIG[13]),
+            Ok(())
+        );
+        assert_eq!(hw.n, writes);
+        assert!(GV100_CE_AUTOCONFIG[13].is_programmed_in(&hw.map));
+
+        struct CountReads {
+            hw: CeHw,
+            reads: u32,
+        }
+        impl RegisterIo for CountReads {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.reads = self.reads.saturating_add(1);
+                self.hw.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.hw.write32(offset, value)
+            }
+        }
+        let mut quiet = CountReads {
+            hw: CeHw::sxm2(map_of(0)),
+            reads: 0,
+        };
+        let outcome = prebond_gv100_ce_pce2lce(&mut quiet, &GV100_CE_AUTOCONFIG[13]);
+        assert_eq!(outcome, Gv100CePrebond::NotWritten);
+        let (reads, writes) = (quiet.reads, quiet.hw.n);
+        assert_eq!(
+            gv100_ce_skipped_after_prebond(&mut quiet, outcome, &GV100_CE_AUTOCONFIG[13]),
+            Ok(())
+        );
+        assert_eq!(quiet.reads, reads, "NotWritten does not read the map");
+        assert_eq!(quiet.hw.n, writes);
     }
 
     #[test]
