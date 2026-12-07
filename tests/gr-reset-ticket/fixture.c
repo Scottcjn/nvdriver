@@ -28,6 +28,8 @@ static bool worker_takes(struct owner *o)
         return false;
     o->req = false;
     nv_rs_gr_reset_ticket_take(&o->t);
+    if (nv_rs_gr_reset_taken_already_done(&o->t))
+        return false;
     return true;
 }
 
@@ -105,12 +107,48 @@ static void request_pending_at_stop_stays_in_flight_until_restart(void)
     assert(!nv_rs_gr_reset_in_flight(&o.t));
 }
 
+/* Request A times out; the worker clears the request flag, then request B publishes ticket 2
+ * and sets the flag before the take. Reset 1 covers both. worker_takes() does not model this
+ * gap: it clears and takes with no room for B in between. The leftover flag must not start a
+ * second reset, because that reset would run with done == requested and busy would be false. */
+static void request_between_flag_clear_and_take_does_not_start_a_second_reset(void)
+{
+    struct owner o = { 0 };
+    u64 first, second;
+    bool started;
+
+    first = request(&o);
+    assert(o.req);
+    o.req = false; /* worker consumes the flag, has not taken tickets yet */
+    second = request(&o); /* B in that window */
+    assert(second > first);
+    assert(o.req);
+    nv_rs_gr_reset_ticket_take(&o.t);
+    assert(nv_rs_gr_reset_in_flight(&o.t));
+    worker_completes(&o); /* reset 1 completes ticket 2 */
+    assert(nv_rs_gr_reset_ticket_done(&o.t, first));
+    assert(nv_rs_gr_reset_ticket_done(&o.t, second));
+    assert(!nv_rs_gr_reset_in_flight(&o.t));
+    started = worker_takes(&o);
+    /* Leftover flag. Starting another reset here would have done == requested. */
+    assert(!started);
+    assert(!nv_rs_gr_reset_in_flight(&o.t));
+    assert(!o.req);
+    /* A later request is still a new ticket and still starts a reset. */
+    (void)request(&o);
+    assert(worker_takes(&o));
+    assert(nv_rs_gr_reset_in_flight(&o.t));
+    worker_completes(&o);
+    assert(!nv_rs_gr_reset_in_flight(&o.t));
+}
+
 int main(void)
 {
     timed_out_request_then_a_second_one();
     requests_the_worker_had_not_seen_share_one_reset();
     request_after_the_take_waits_for_the_next_reset();
     request_pending_at_stop_stays_in_flight_until_restart();
+    request_between_flag_clear_and_take_does_not_start_a_second_reset();
     puts("gr_reset_ticket fixture passed");
     return 0;
 }

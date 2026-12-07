@@ -9,6 +9,10 @@
  * that arrive before it looks are served by one reset. When that reset completes, every ticket
  * it took is done. A GR reset is in flight while a ticket is handed out and not done.
  *
+ * A request can land after the flag is cleared and before the take. That reset covers it, but
+ * its flag stays set. The next take then sees a ticket already completed (done >= taken).
+ * Starting another reset would run with done == requested, so busy would read false. Skip it.
+ *
  * A single "busy" flag set at request and cleared at completion was not enough: a requester
  * that timed out leaves the worker running, a second request then sets the flag and queues,
  * and the first completion clears the flag (and woke the second requester) while the second
@@ -58,11 +62,18 @@ static inline u64 nv_rs_gr_reset_ticket_request(struct nv_rs_gr_reset_tickets *t
 
 /* Worker, after it cleared the request flag and before the reset: the reset covers every
  * ticket handed out by now. A request that raises the flag after this is served by the next
- * reset; one whose ticket this read already sees is served twice, which is harmless. */
+ * reset, unless its ticket was already in this snapshot (then skip: taken already done). */
 static inline void nv_rs_gr_reset_ticket_take(struct nv_rs_gr_reset_tickets *t)
 {
     nv_rs_ticket_full_barrier();
     t->taken = nv_rs_ticket_load(&t->requested);
+}
+
+/* Worker, after take: this snapshot is already completed, so a leftover request flag must
+ * not start another reset. A genuinely newer ticket has taken > done and still resets. */
+static inline bool nv_rs_gr_reset_taken_already_done(struct nv_rs_gr_reset_tickets *t)
+{
+    return nv_rs_ticket_load(&t->done) >= t->taken;
 }
 
 /* Worker, once the reset it took tickets for has finished (whatever its result). */

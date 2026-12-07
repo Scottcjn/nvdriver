@@ -700,7 +700,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         /* The reset the caller now runs serves every request made so far. */
         nv_rs_gr_reset_ticket_take(&owner->runtime_gr_reset);
-        return 1;
+        if (!nv_rs_gr_reset_taken_already_done(&owner->runtime_gr_reset))
+            return 1;
+        /* Leftover flag from a request this take already completed. Starting another
+         * reset would run with done == requested, so busy would read false. */
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_hshub_req, false);
