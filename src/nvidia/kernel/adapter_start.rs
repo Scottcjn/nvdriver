@@ -13,7 +13,7 @@ use crate::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     bringup::ExecutedStatus,
-    bus_stage, mc_load, mc_reset,
+    bus_stage, ce_prebond_slot, mc_load, mc_reset,
     stage::{self, Nv033863Record, Sanity},
     thread_timeout::Node,
     timer::init as timer_init,
@@ -261,6 +261,8 @@ impl mc_load::Io for McRegisters<'_> {
 /// Note codes logged by the first-open hardware bring-up stages.
 const NOTE_MC_RESET: u32 = 0x4d43_0003;
 const NOTE_MC_RESET_ENABLE: u32 = 0x4d43_0004;
+/// 1: the map was written. 2: a write was attempted and failed.
+/// 3: an attempted outcome could not be stored.
 const NOTE_CE_PREBOND: u32 = 0x5343_0002;
 const NOTE_RESET_DIAGNOSTIC: u32 = 0x4d43_00d0;
 const NOTE_MC_LOAD: u32 = 0x4d43_0001;
@@ -1159,6 +1161,10 @@ impl<'a> StageOwner<'a> {
     fn run_pre_init(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         self.pci_token = guard.pci_token();
+        // A reused PCI token must not observe an earlier start's outcome. The
+        // start of `run_first_open_stages` clears too; this covers a token the
+        // lease pointer and the register guard do not share.
+        crate::pmu_bringup::clear_gv100_ce_prebond(self.pci_token);
         // Original _nv000790rm pre-stage order:
         // 1. PTIMER InitLocked (line 649) so PTIMER ticks for Devinit delays.
         // 2. Cold-POST via VBIOS PMU Devinit (_nv000283rm, line 741) if 0x2240c bit 1 is clear.
@@ -1234,28 +1240,32 @@ impl<'a> StageOwner<'a> {
                 )
                 .record(),
             );
-            // Always record the outcome, including NotWritten, so a previous Wrote
-            // for this PCI function cannot outlive a start that did not write.
-            crate::pmu_bringup::note_gv100_ce_prebond(self.pci_token, outcome);
+            // NotWritten takes no slot: the clear above already dropped a stale one.
             if outcome.attempted() {
-                // 1: the map was written. 2: a write was attempted and failed.
-                let detail = if matches!(
-                    outcome,
-                    nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::WriteFailed
-                ) {
-                    2
-                } else {
-                    1
+                let noted = crate::pmu_bringup::note_gv100_ce_prebond(self.pci_token, outcome);
+                let detail = match noted {
+                    ce_prebond_slot::Gv100CePrebondNote::Stored => {
+                        if matches!(
+                            outcome,
+                            nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::WriteFailed
+                        ) {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    ce_prebond_slot::Gv100CePrebondNote::Lost
+                    | ce_prebond_slot::Gv100CePrebondNote::Rejected
+                    | ce_prebond_slot::Gv100CePrebondNote::Vacant => 3,
                 };
                 unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, detail) };
+                // Lost still reaches the CE step, which fails the hold. Rejected
+                // (or a vacant result for a real attempt) has nothing for that
+                // step to see, so stop before load.
+                if ce_prebond_slot::gv100_ce_prebond_note_rejects_start(outcome, noted) {
+                    return Err(NvStatus(0x40));
+                }
             }
-        } else {
-            // Level 9 can still reach the CE step with NVLink off. A note left by an
-            // earlier start that did write must not fail that skipped bring-up.
-            crate::pmu_bringup::note_gv100_ce_prebond(
-                self.pci_token,
-                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten,
-            );
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
@@ -1410,6 +1420,11 @@ impl<'a> StageOwner<'a> {
 
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
+        // The CE step frees a note it consumes. A start that fails before
+        // that take must not leave the slot (or a lost mark) occupied.
+        if !self.pci_token.is_null() {
+            crate::pmu_bringup::clear_gv100_ce_prebond(self.pci_token);
+        }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
             return Ok(());
         };
@@ -1681,6 +1696,8 @@ fn run_first_open_stages(
     runtime: bool,
     level: u32,
 ) -> Result<(), i32> {
+    // New start: drop a note this PCI function never got to take.
+    crate::pmu_bringup::clear_gv100_ce_prebond(lease.pci_token());
     if inventory {
         log_inventory(lease)?;
     }

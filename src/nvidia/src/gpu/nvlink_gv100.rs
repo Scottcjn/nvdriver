@@ -1447,7 +1447,7 @@ pub const fn is_gv100_boot0(boot0: u32) -> bool {
     boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x140
 }
 
-/// What [`prebond_gv100_ce_pce2lce`] did to the CE map.
+/// What [`prebond_gv100_ce_pce2lce`] did to the CE map, or that the handoff lost an attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gv100CePrebond {
     /// The map was not written.
@@ -1456,6 +1456,9 @@ pub enum Gv100CePrebond {
     Wrote,
     /// A map write was attempted and at least one failed. Earlier words may have landed.
     WriteFailed,
+    /// An attempted write could not be stored for this PCI function. The CE step must fail.
+    /// [`prebond_gv100_ce_pce2lce`] does not return this; the slot handoff does.
+    Unstored,
 }
 
 impl Gv100CePrebond {
@@ -1500,12 +1503,17 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
 
 /// After bring-up returned [`Gv100CeBringup::Skipped`]: if prebond wrote or tried to write
 /// `record`, the hardware map must still read back as that record. The skipped path does not
-/// rewrite it. [`Gv100CePrebond::NotWritten`] reads nothing and succeeds. Never writes.
+/// rewrite it. [`Gv100CePrebond::NotWritten`] reads nothing and succeeds.
+/// [`Gv100CePrebond::Unstored`] fails without a register access: the attempt was lost, so a
+/// matching map is not evidence it can be ignored. Never writes.
 pub fn gv100_ce_skipped_after_prebond<R: RegisterIo>(
     regs: &mut R,
     prebond: Gv100CePrebond,
     record: &Gv100CeAutoConfigRecord,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    if matches!(prebond, Gv100CePrebond::Unstored) {
+        return Err(nv_rs_abi::NvStatus(0x40));
+    }
     if !prebond.attempted() {
         return Ok(());
     }
