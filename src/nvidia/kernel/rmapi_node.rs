@@ -4596,15 +4596,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
 
 /// #500: an open of an already started GV100 retries what an earlier CE map pass left
 /// pending, so a hidden LCE or unknown CE facts do not have to wait for another GPU's
-/// activation: the facts are re-read if needed, and only if the cache still holds an
-/// unconfirmed pulse or a pending runlist restore, a phase-2 pass for this GPU alone runs.
-/// The caller holds the node lock, which serializes the GPU's runlist submits and preempts
-/// and every GR reset request, as [`crate::rmapi_engine::LiveEnginePool::update_ce_maps`]
-/// requires. Nothing runs for a GPU that is not started.
+/// activation. The facts are re-read, with the live switch off as well as on, when they
+/// are `Unknown` or an earlier re-read failed. A phase-2 pass (map write, CE pulse,
+/// runlists) runs only when `nvlink_ce_live_switch` is set and the cache still holds an
+/// unconfirmed pulse or a pending runlist restore.
 ///
-/// Nothing runs at all unless `nvlink_ce_live_switch=1`: without the live switch no pulse
-/// or restore is left pending, and the retry would take a shared reference to the engine
-/// pool that UVM's channel paths (under `nv_rs_rm_api_lock`, not this lock) may mutate.
+/// `nv_rs_rmapi_gpu_open_index` already holds `nv_rs_rmapi_lock` (`nv_rs_rmapi_node_lock`)
+/// across this call. That mutex is not recursive, so it is not taken again. `nv_rs_rm_api_lock`
+/// is not taken either: the order is that lock, then the node lock, and open does not hold
+/// the outer one. The engine pool is touched only when a read-only re-read is needed or the
+/// live switch is on. UVM may mutate the pool under `nv_rs_rm_api_lock` alone, so a GPU
+/// that needs neither is left alone. The re-read itself only reads the CE map.
 ///
 /// # Safety
 /// The caller holds the node lock; `node` is the live node.
@@ -4614,7 +4616,9 @@ unsafe fn ce_retry_on_open(node: &mut Node, minor: u32) {
         unsafe extern "C" {
             fn nv_rs_nvlink_ce_live_switch() -> bool;
         }
-        if !nv_rs_nvlink_ce_live_switch() {
+        let live = nv_rs_nvlink_ce_live_switch();
+        let needs_reread = node.gpu_ce_needs_readonly_reread(minor);
+        if !needs_reread && !live {
             return;
         }
         let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor) else {
@@ -4626,7 +4630,8 @@ unsafe fn ce_retry_on_open(node: &mut Node, minor: u32) {
         };
         let cache = &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE;
         let address = crate::pmu_bringup::gv100_ce_cache_address(pci);
-        if !node.gpu_ce_open_retry(minor, cache, address, || engines.read_ce_map(gpu_id)) {
+        let phase2 = node.gpu_ce_open_retry(minor, cache, address, || engines.read_ce_map(gpu_id));
+        if !node::ce_open_may_rewrite_map(live) || !phase2 {
             return;
         }
         let ce_changes = engines.update_ce_maps(Some(gpu_id));

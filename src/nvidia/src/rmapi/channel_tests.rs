@@ -5939,3 +5939,98 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     assert!(!channel::is_compute_mmio_class(0xc997));
     assert!(!channel::is_compute_mmio_class(0xc0c0));
 }
+
+/// Attach stored `CeState::Unknown` and did not set `ce_reread_pending`. An open with the
+/// live switch off is the fact-only half of [`super::node::ControlNode::gpu_ce_open_retry`]:
+/// it re-reads the map and does not call `update_ce_maps`.
+#[test]
+fn open_with_the_live_switch_off_rereads_unknown_ce_facts_without_writing() {
+    use super::gpu::CeState;
+    use crate::gpu::nvlink_gv100::{
+        read_gv100_ce_map, Gv100CeTopologyCache, CE_GRCE_CONFIG_0, CE_PCE2LCE_CONFIG_BASE,
+    };
+    use crate::gpu::registers::RegisterIo;
+
+    let mut world = World::new();
+    let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+    values[1] = 1;
+    values[2] = 0xbadf_1000;
+    world.node.gpu_attach_registers(0, &values).unwrap();
+    {
+        let facts = world.node.gpus.facts(GPU).unwrap();
+        assert!(matches!(facts.ce, CeState::Unknown));
+        assert!(!facts.ce_reread_pending);
+    }
+    assert!(world.node.gpu_ce_needs_readonly_reread(0));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        status::INVALID_CLASS.0
+    );
+
+    /// Record 5: LCEs 0–4, including LCE 1, which `copy_params(0, 1)` asks for.
+    const RECORD_5: [u32; 11] = [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf, 0, 0];
+    struct Probe {
+        map: [u32; 11],
+        reads: u32,
+        writes: u32,
+    }
+    impl RegisterIo for Probe {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.reads = self.reads.saturating_add(1);
+            let word = if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&offset) {
+                let index = ((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize;
+                self.map.get(index).copied()
+            } else if offset == CE_GRCE_CONFIG_0 || offset == CE_GRCE_CONFIG_0 + 4 {
+                let index = 9 + ((offset - CE_GRCE_CONFIG_0) / 4) as usize;
+                self.map.get(index).copied()
+            } else {
+                None
+            };
+            word.ok_or(NvStatus(0x25))
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            self.writes = self.writes.saturating_add(1);
+            Err(NvStatus(0x40))
+        }
+    }
+    let mut probe = Probe {
+        map: RECORD_5,
+        reads: 0,
+        writes: 0,
+    };
+    let cache = Gv100CeTopologyCache::new();
+    let phase2 = world
+        .node
+        .gpu_ce_open_retry(0, &cache, Some(0x00b3_0000), || {
+            read_gv100_ce_map(&mut probe)
+        });
+    assert!(
+        probe.reads > 0,
+        "open does not re-read Unknown CE facts while the live switch is off"
+    );
+    assert_eq!(probe.writes, 0, "the fact re-read wrote the CE map");
+    assert!(!phase2, "a clean map must not ask for a map-writing pass");
+    match world.node.gpus.facts(GPU).unwrap().ce {
+        CeState::Loaded(mapping) => assert_eq!(!mapping.stubbed() & 0x1ff, 0x1f),
+        other => panic!("facts stayed {other:?}"),
+    }
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    assert!(!world.node.gpu_ce_needs_readonly_reread(0));
+    // The kernel open path calls `update_ce_maps` only through this gate. Switch off: no write.
+    assert!(!super::node::ce_open_may_rewrite_map(false));
+    assert!(super::node::ce_open_may_rewrite_map(true));
+}

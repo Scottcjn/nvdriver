@@ -402,6 +402,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Default for ControlNode<C, R, A
     }
 }
 
+/// The open path may rewrite the CE map only when the live switch is on. The fact
+/// re-read runs either way and must not call the map-writing pass.
+pub const fn ce_open_may_rewrite_map(live_switch: bool) -> bool {
+    live_switch
+}
+
 impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub const fn new() -> Self {
         Self {
@@ -6213,7 +6219,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// current map in `kernel_ce::REGISTERS` order. Never touches the hardware beyond `read`.
     ///
     /// The CE facts are re-read, with the unconfirmed LCEs hidden, when the map changed, when
-    /// the unconfirmed set changed, or when an earlier re-read failed (it left them `Unknown`).
+    /// the unconfirmed set changed, when an earlier re-read failed (it left them `Unknown`),
+    /// or when they are still `Unknown` from an attach that did not set the pending flag.
     /// Facts not loaded yet keep the set, and the attach that reads the registers hides it.
     pub fn gpu_ce_map_pass(
         &mut self,
@@ -6225,7 +6232,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(facts) = self.gpus.facts_mut(gpu_id) else {
             return;
         };
-        let reread = changed || facts.ce_reread_pending || facts.ce_unconfirmed != unconfirmed;
+        // Unknown facts (an attach that could not read the map, which does not set the
+        // pending flag) are re-read too. NotLoaded stays for the attach itself.
+        let reread = changed
+            || facts.ce_reread_pending
+            || facts.ce_unconfirmed != unconfirmed
+            || matches!(facts.ce, CeState::Unknown);
         facts.ce_unconfirmed = unconfirmed;
         if !reread {
             return;
@@ -6274,12 +6286,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpu_ce_map_pass(gpu_id, gv100, unconfirmed, read);
     }
 
+    /// Whether an open of `minor` should re-read CE facts even with the live switch off:
+    /// an attached GV100 whose facts are [`CeState::Unknown`] or whose last re-read failed.
+    pub fn gpu_ce_needs_readonly_reread(&self, minor: u32) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        self.gpus.facts(gpu_id).is_some_and(|facts| {
+            facts.arch()[0] == 0x140
+                && facts.display_fuse.is_some()
+                && (matches!(facts.ce, CeState::Unknown) || facts.ce_reread_pending)
+        })
+    }
+
     /// On an open of the device node `minor` of a GV100 whose attach registers were already
     /// read (an earlier open attached it; [`Self::gpu_open`] alone only marks the facts
     /// `Unknown`, and the first attach reads the registers itself): the fact-only part of retrying what an earlier CE map pass left
-    /// pending, without waiting for another activation. Re-reads the facts if an earlier
-    /// re-read failed or the unconfirmed set `cache` holds for `address` differs from the one
-    /// they hide ([`Self::gpu_ce_map_pass`] with no map change); touches no runlist.
+    /// pending, without waiting for another activation. Re-reads the facts when they are
+    /// `Unknown`, when an earlier re-read failed, or when the unconfirmed set `cache` holds
+    /// for `address` differs from the one they hide ([`Self::gpu_ce_map_pass`] with no map
+    /// change); touches no runlist.
     ///
     /// Returns whether `cache` still holds an unconfirmed pulse or a pending runlist restore
     /// for the GPU: those need a phase-2 pass, which the caller may run only under the lock
