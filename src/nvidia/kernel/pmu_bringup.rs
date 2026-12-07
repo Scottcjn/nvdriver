@@ -58,6 +58,7 @@ use crate::{
     registry::CompleteDwordRegistry,
     timeout_runtime::InitialNbsi,
 };
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use core::{ffi::c_void, hint::black_box, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -3207,15 +3208,40 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // KernelNvlink's state load; the map follows the real peers
                                 // only after training (rmapi_engine, phase 2).
                                 let mut ce_ready = true;
+                                let ce_pci = io.registers.pci_token();
+                                let ce_address = gv100_ce_cache_address(ce_pci);
+                                // Consumed on every outcome so a later GPU or a later load
+                                // does not see this attempt.
+                                let prebond = take_gv100_ce_prebond(ce_pci);
                                 match nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup(
                                     io.registers,
                                     &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
-                                    gv100_ce_cache_address(io.registers.pci_token()),
+                                    ce_address,
                                     unsafe { nv_rs_nvlink_enabled() },
                                     nvlink_ready,
                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                 ) {
-                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {}
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {
+                                        // Prebond can have written before a later BOOT0 or
+                                        // IOCTRL read makes bring-up skip. Read the map back;
+                                        // do not rewrite it. No write from prebond: unchanged.
+                                        let record =
+                                            nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup_choice(
+                                                &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
+                                                ce_address,
+                                            )
+                                            .record();
+                                        if nv_rs_core::gpu::nvlink_gv100::gv100_ce_skipped_after_prebond(
+                                            io.registers,
+                                            prebond,
+                                            record,
+                                        )
+                                        .is_err()
+                                        {
+                                            ce_ready = false;
+                                            self.steps &= !STEP_CE_MAP;
+                                        }
+                                    }
                                     Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::FusedOff {
                                         changed,
                                     }) => {
@@ -3755,6 +3781,122 @@ fn log_hbm_outcome(
 /// the auto-config record, `[23:16]` the record the cache matched (0xff none, or 0xff with
 /// record bits 0 for the fused-off record-0 path).
 const NOTE_CE_BRINGUP: u32 = 0x4345_0001;
+
+/// Prebond outcome for one PCI function, kept until the CE bring-up step consumes it.
+/// Kind: 0 empty, 1 not written, 2 wrote, 3 write failed. Not part of the topology cache.
+const GV100_CE_PREBOND_SLOTS: usize = 32;
+struct Gv100CePrebondSlot {
+    pci: AtomicUsize,
+    kind: AtomicU8,
+}
+static GV100_CE_PREBOND: [Gv100CePrebondSlot; GV100_CE_PREBOND_SLOTS] = [const {
+    Gv100CePrebondSlot {
+        pci: AtomicUsize::new(0),
+        kind: AtomicU8::new(0),
+    }
+}; GV100_CE_PREBOND_SLOTS];
+static GV100_CE_PREBOND_OVERFLOW_PCI: AtomicUsize = AtomicUsize::new(0);
+static GV100_CE_PREBOND_OVERFLOW_KIND: AtomicU8 = AtomicU8::new(0);
+
+fn gv100_ce_prebond_kind(kind: u8) -> nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond {
+    match kind {
+        2 => nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::Wrote,
+        3 => nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::WriteFailed,
+        _ => nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten,
+    }
+}
+
+fn gv100_ce_prebond_code(outcome: nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond) -> u8 {
+    match outcome {
+        nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten => 1,
+        nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::Wrote => 2,
+        nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::WriteFailed => 3,
+    }
+}
+
+/// Records `outcome` for `pci` until [`take_gv100_ce_prebond`]. A null token is ignored.
+/// Replaces an existing note for the same function. When every slot is taken, the note is
+/// kept in one overflow slot if that slot is empty or already this function; another
+/// function's note already there is left as it is (eight GPUs fit in the table).
+pub(crate) fn note_gv100_ce_prebond(
+    pci: *mut c_void,
+    outcome: nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond,
+) {
+    let key = pci as usize;
+    if key == 0 {
+        return;
+    }
+    let kind = gv100_ce_prebond_code(outcome);
+    let mut index = 0;
+    while index < GV100_CE_PREBOND_SLOTS {
+        let Some(slot) = GV100_CE_PREBOND.get(index) else {
+            break;
+        };
+        if slot.pci.load(Ordering::Acquire) == key {
+            slot.kind.store(kind, Ordering::Release);
+            return;
+        }
+        index = index.saturating_add(1);
+    }
+    index = 0;
+    while index < GV100_CE_PREBOND_SLOTS {
+        let Some(slot) = GV100_CE_PREBOND.get(index) else {
+            break;
+        };
+        match slot
+            .pci
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                slot.kind.store(kind, Ordering::Release);
+                return;
+            }
+            Err(found) if found == key => {
+                slot.kind.store(kind, Ordering::Release);
+                return;
+            }
+            Err(_) => {}
+        }
+        index = index.saturating_add(1);
+    }
+    match GV100_CE_PREBOND_OVERFLOW_PCI.compare_exchange(
+        0,
+        key,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => GV100_CE_PREBOND_OVERFLOW_KIND.store(kind, Ordering::Release),
+        Err(found) if found == key => {
+            GV100_CE_PREBOND_OVERFLOW_KIND.store(kind, Ordering::Release);
+        }
+        Err(_) => {}
+    }
+}
+
+/// The note [`note_gv100_ce_prebond`] stored for `pci`, then cleared to not-written.
+/// No note (or a null token) is [`Gv100CePrebond::NotWritten`].
+pub(crate) fn take_gv100_ce_prebond(
+    pci: *mut c_void,
+) -> nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond {
+    let key = pci as usize;
+    if key == 0 {
+        return nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten;
+    }
+    let mut index = 0;
+    while index < GV100_CE_PREBOND_SLOTS {
+        let Some(slot) = GV100_CE_PREBOND.get(index) else {
+            break;
+        };
+        if slot.pci.load(Ordering::Acquire) == key {
+            return gv100_ce_prebond_kind(slot.kind.swap(1, Ordering::AcqRel));
+        }
+        index = index.saturating_add(1);
+    }
+    if GV100_CE_PREBOND_OVERFLOW_PCI.load(Ordering::Acquire) == key {
+        return gv100_ce_prebond_kind(GV100_CE_PREBOND_OVERFLOW_KIND.swap(1, Ordering::AcqRel));
+    }
+    nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten
+}
 
 /// The `GV100_CE_TOPOLOGY_CACHE` address of `pci` (`None` when the PCI function is unknown).
 pub(crate) fn gv100_ce_cache_address(pci: *mut c_void) -> Option<u32> {

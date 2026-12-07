@@ -1225,20 +1225,37 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3
-            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() } {
+            let outcome = nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(
                 guard,
                 nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup_choice(
                     &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
                     crate::pmu_bringup::gv100_ce_cache_address(self.pci_token),
                 )
                 .record(),
-            )
-        {
-            // CEs were left disabled with another map than the bring-up record (a warm handoff
-            // from stock that cached a bigger record, #134 / #500): bonded while still in reset.
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+            );
+            // Always record the outcome, including NotWritten, so a previous Wrote
+            // for this PCI function cannot outlive a start that did not write.
+            crate::pmu_bringup::note_gv100_ce_prebond(self.pci_token, outcome);
+            if outcome.attempted() {
+                // 1: the map was written. 2: a write was attempted and failed.
+                let detail = if matches!(
+                    outcome,
+                    nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::WriteFailed
+                ) {
+                    2
+                } else {
+                    1
+                };
+                unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, detail) };
+            }
+        } else {
+            // Level 9 can still reach the CE step with NVLink off. A note left by an
+            // earlier start that did write must not fail that skipped bring-up.
+            crate::pmu_bringup::note_gv100_ce_prebond(
+                self.pci_token,
+                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond::NotWritten,
+            );
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
