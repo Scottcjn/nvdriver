@@ -16,7 +16,7 @@ use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites}
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
-use crate::rmapi::gpu::{Bound, CeState, GpuClasses, Kind};
+use crate::rmapi::gpu::{Bound, CeState, GpuClasses, GpuFacts, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
@@ -402,8 +402,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Default for ControlNode<C, R, A
     }
 }
 
-/// The open path may rewrite the CE map only when the live switch is on. The fact
-/// re-read runs either way and must not call the map-writing pass.
+/// The open path may rewrite the CE map only when the live switch is on. With the
+/// switch off, the open returns before the engine pool; the fact re-read is the
+/// adapter's register handoff ([`ControlNode::gpu_ce_readonly_reread`]).
 pub const fn ce_open_may_rewrite_map(live_switch: bool) -> bool {
     live_switch
 }
@@ -6145,6 +6146,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
     }
 
+    /// Copy-engine state from eleven [`kernel_ce::REGISTERS`] words the caller has already
+    /// masked for unconfirmed LCEs.
+    fn ce_state_from_decoded_words(
+        arch: [u32; 3],
+        words: &[u32; kernel_ce::REGISTERS.len()],
+    ) -> CeState {
+        match CeMapping::from_registers_for_arch(arch, words) {
+            Some(mapping) => CeState::Loaded(mapping),
+            None => CeState::Unknown,
+        }
+    }
+
+    /// CE facts from the eleven copy-engine words. GV100 hides `facts.ce_unconfirmed`.
+    /// The PCIe P100 fallback is the one attach publishes when those PCE words did not
+    /// answer. Display fuse, floorsweep, framebuffer geometry, ECC, the NVLink mask and
+    /// temperature are not written.
+    fn store_ce_facts_from_words(
+        facts: &mut GpuFacts,
+        mut words: [u32; kernel_ce::REGISTERS.len()],
+    ) {
+        let arch = facts.arch();
+        if arch[0] == 0x140 {
+            // LCEs a #500 phase-2 switch left unconfirmed stay hidden until confirmed.
+            crate::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, facts.ce_unconfirmed);
+        }
+        facts.ce = if facts.pci_device_id == 0x15f8_10de
+            && arch[..2] == [0x130, 0]
+            && facts.active_nvlink_mask == 0
+            && CeMapping::gp100_topology_unreadable(&words)
+        {
+            // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+            CeState::Loaded(CeMapping::from_present_mask(0x07, 0))
+        } else {
+            Self::ce_state_from_decoded_words(arch, &words)
+        };
+    }
+
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
     pub fn gpu_attach_registers(
         &mut self,
@@ -6160,12 +6198,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             jtag: values[0],
             fuse: values[1],
         });
-        let mut words = [0u32; kernel_ce::REGISTERS.len()];
-        words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        if facts.arch()[0] == 0x140 {
-            // LCEs a #500 phase-2 switch left unconfirmed stay hidden until confirmed.
-            crate::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, facts.ce_unconfirmed);
-        }
+        let mut ce_words = [0u32; kernel_ce::REGISTERS.len()];
+        ce_words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
@@ -6179,22 +6213,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
-        let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
-            && arch[..2] == [0x130, 0]
-            && active_nvlink_mask == 0
-            && CeMapping::gp100_topology_unreadable(&words)
-        {
-            // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
-            // Publish one mapping for the CE caps and engine/class enumeration.
-            Some(CeMapping::from_present_mask(0x07, 0))
-        } else {
-            CeMapping::from_registers_for_arch(arch, &words)
-        };
-        facts.ce = match mapping {
-            Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
-        };
+        Self::store_ce_facts_from_words(facts, ce_words);
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
         if (tsense >> 20) != 0xbad && tsense != u32::MAX {
@@ -6251,8 +6270,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             words
         });
         let arch = facts.arch();
-        facts.ce = match words.and_then(|w| CeMapping::from_registers_for_arch(arch, &w)) {
-            Some(mapping) => CeState::Loaded(mapping),
+        facts.ce = match words {
+            Some(words) => Self::ce_state_from_decoded_words(arch, &words),
             None => CeState::Unknown,
         };
         facts.ce_reread_pending = matches!(facts.ce, CeState::Unknown);
@@ -6288,6 +6307,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether an open of `minor` should re-read CE facts even with the live switch off:
     /// an attached GV100 whose facts are [`CeState::Unknown`] or whose last re-read failed.
+    ///
+    /// The open path does not touch the engine pool for this. The adapter reads
+    /// [`kernel_ce::REGISTERS`] through its own BAR mapping and passes the words to
+    /// [`Self::gpu_ce_readonly_reread`].
     pub fn gpu_ce_needs_readonly_reread(&self, minor: u32) -> bool {
         let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
             return false;
@@ -6299,9 +6322,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         })
     }
 
-    /// On an open of the device node `minor` of a GV100 whose attach registers were already
-    /// read (an earlier open attached it; [`Self::gpu_open`] alone only marks the facts
-    /// `Unknown`, and the first attach reads the registers itself): the fact-only part of retrying what an earlier CE map pass left
+    /// Re-derive only the copy-engine facts from the eleven [`kernel_ce::REGISTERS`] words
+    /// the adapter read through its own BAR mapping. Same unconfirmed-LCE mask and the same
+    /// mapping rule as attach ([`Self::store_ce_facts_from_words`]). A GV100 word the bus did
+    /// not answer (`0xbadxxxxx` or all-ones) leaves the facts [`CeState::Unknown`] and does
+    /// not clear `ce_reread_pending`. A mapping that loads clears the flag. Display fuse,
+    /// floorsweep, framebuffer geometry, ECC, the NVLink mask and temperature are not written.
+    pub fn gpu_ce_readonly_reread(
+        &mut self,
+        minor: u32,
+        values: &[u32; kernel_ce::REGISTERS.len()],
+    ) -> Result<(), i32> {
+        let gpu_id = self.gpus.gpu_id_of_minor(minor).ok_or(system::ENOENT)?;
+        {
+            let facts = self.gpus.facts_mut(gpu_id).ok_or(system::ENOENT)?;
+            let unreadable = facts.arch()[0] == 0x140
+                && values
+                    .iter()
+                    .any(|word| *word == u32::MAX || (*word >> 20) == 0xbad);
+            if unreadable {
+                facts.ce = CeState::Unknown;
+            } else {
+                Self::store_ce_facts_from_words(facts, *values);
+                if matches!(facts.ce, CeState::Loaded(_)) {
+                    facts.ce_reread_pending = false;
+                }
+            }
+        }
+        if let Some(instance) = self.gpus.instance_of(gpu_id) {
+            self.cache.flush(instance as u8);
+        }
+        Ok(())
+    }
+
+    /// Fact-only half of a live-switch open of device node `minor` on a GV100 whose attach
+    /// registers were already read (an earlier open attached it; [`Self::gpu_open`] alone
+    /// only marks the facts `Unknown`, and the first attach reads the registers itself).
+    /// With the switch off the open does not call this: the adapter reads the eleven
+    /// copy-engine words and calls [`Self::gpu_ce_readonly_reread`], which does not use
+    /// the engine pool. This is the fact-only part of retrying what an earlier CE map pass left
     /// pending, without waiting for another activation. Re-reads the facts when they are
     /// `Unknown`, when an earlier re-read failed, or when the unconfirmed set `cache` holds
     /// for `address` differs from the one they hide ([`Self::gpu_ce_map_pass`] with no map

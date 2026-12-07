@@ -5940,9 +5940,9 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     assert!(!channel::is_compute_mmio_class(0xc0c0));
 }
 
-/// Attach stored `CeState::Unknown` and did not set `ce_reread_pending`. An open with the
-/// live switch off is the fact-only half of [`super::node::ControlNode::gpu_ce_open_retry`]:
-/// it re-reads the map and does not call `update_ce_maps`.
+/// `gpu_ce_open_retry` re-reads unknown CE facts and does not write the map. The device
+/// open with the live switch off does not call it: that path is the adapter's CE-word
+/// handoff, covered by [`open_ce_reread_loads_only_the_copy_engine_facts`].
 #[test]
 fn open_with_the_live_switch_off_rereads_unknown_ce_facts_without_writing() {
     use super::gpu::CeState;
@@ -6033,4 +6033,217 @@ fn open_with_the_live_switch_off_rereads_unknown_ce_facts_without_writing() {
     // The kernel open path calls `update_ce_maps` only through this gate. Switch off: no write.
     assert!(!super::node::ce_open_may_rewrite_map(false));
     assert!(super::node::ce_open_may_rewrite_map(true));
+}
+
+/// Attach stored unknown CE facts. A later open re-reads only the eleven copy-engine
+/// words: good words load the facts and allow a copy-engine class, bad words (`0xbadxxxxx`
+/// or all-ones) leave the facts unknown. Floorsweep and framebuffer geometry stay put.
+#[test]
+fn open_ce_reread_loads_only_the_copy_engine_facts() {
+    use super::gpu::CeState;
+    use super::providers::kernel_ce;
+
+    // PCE2LCE_CONFIG(0..9) then GRCE_CONFIG(0..2): 0x104040..0x104060, 0x104034, 0x104038.
+    assert_eq!(
+        kernel_ce::REGISTERS,
+        [
+            0x10_4040, 0x10_4044, 0x10_4048, 0x10_404c, 0x10_4050, 0x10_4054, 0x10_4058, 0x10_405c,
+            0x10_4060, 0x10_4034, 0x10_4038,
+        ]
+    );
+    /// Record 5: LCEs 0–4, including LCE 1, which `copy_params(0, 1)` asks for.
+    const RECORD_5: [u32; 11] = [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf, 0, 0];
+    /// Full Tesla V100 framebuffer geometry (`FbGeometry::gv100_default`).
+    const V100_FB: [u32; 11] = [
+        8,
+        16,
+        0,
+        0,
+        0,
+        16,
+        4 << 28,
+        (4 << 16) | 96,
+        (4 << 16) | 96,
+        7,
+        0xbadf_0000,
+    ];
+
+    let mut world = World::new();
+    let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+    values[0] = 0xa;
+    values[1] = 1;
+    values[2..13].copy_from_slice(&[0xbadf_1000u32; 11]);
+    values[13] = 6;
+    values[14] = 5;
+    values[22] = 1;
+    values[23] = 3;
+    values[29] = 40;
+    values[30..41].copy_from_slice(&V100_FB);
+    world.node.gpu_attach_registers(0, &values).unwrap();
+    {
+        let facts = world.node.gpus.facts(GPU).unwrap();
+        assert!(matches!(facts.ce, CeState::Unknown));
+        assert!(!facts.ce_reread_pending);
+        assert!(facts.gr_fs.is_some());
+        assert_eq!(facts.fb_geo, Some(super::gpu::FbGeometry::gv100_default()));
+        assert!(facts.ecc_enabled);
+        assert_eq!(facts.active_nvlink_mask, 1);
+        assert_eq!(facts.temp_celsius, 40);
+    }
+    let gr_fs = world.node.gpus.facts(GPU).unwrap().gr_fs;
+    let fb_geo = world.node.gpus.facts(GPU).unwrap().fb_geo;
+    let fuse = world.node.gpus.facts(GPU).unwrap().display_fuse;
+    world.node.gpus.facts_mut(GPU).unwrap().ce_reread_pending = true;
+    // LCE 2's pulse is still unconfirmed: a good re-read must keep it hidden.
+    world.node.gpus.facts_mut(GPU).unwrap().ce_unconfirmed = 1 << 2;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        status::INVALID_CLASS.0
+    );
+
+    let neighbors_held = |world: &World| {
+        let facts = world.node.gpus.facts(GPU).unwrap();
+        assert_eq!(facts.gr_fs, gr_fs);
+        assert_eq!(facts.fb_geo, fb_geo);
+        assert_eq!(facts.display_fuse, fuse);
+        assert!(facts.ecc_enabled);
+        assert_eq!(facts.active_nvlink_mask, 1);
+        assert_eq!(facts.temp_celsius, 40);
+        assert_eq!(facts.ce_unconfirmed, 1 << 2);
+    };
+    assert_eq!(
+        world.node.gpu_ce_readonly_reread(0, &[u32::MAX; 11]),
+        Ok(())
+    );
+    {
+        let facts = world.node.gpus.facts(GPU).unwrap();
+        assert!(
+            matches!(facts.ce, CeState::Unknown),
+            "all-ones CE words loaded {:?}",
+            facts.ce
+        );
+        assert!(facts.ce_reread_pending);
+    }
+    neighbors_held(&world);
+    let mut one_bad = RECORD_5;
+    one_bad[3] = 0xbadf_1000;
+    assert_eq!(world.node.gpu_ce_readonly_reread(0, &one_bad), Ok(()));
+    assert!(matches!(
+        world.node.gpus.facts(GPU).unwrap().ce,
+        CeState::Unknown
+    ));
+    assert!(world.node.gpus.facts(GPU).unwrap().ce_reread_pending);
+    neighbors_held(&world);
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        status::INVALID_CLASS.0
+    );
+
+    assert_eq!(world.node.gpu_ce_readonly_reread(0, &RECORD_5), Ok(()));
+    match world.node.gpus.facts(GPU).unwrap().ce {
+        CeState::Loaded(mapping) => {
+            assert_eq!(!mapping.stubbed() & 0x1ff, 0x1f & !(1 << 2));
+        }
+        other => panic!("facts stayed {other:?}"),
+    }
+    assert!(!world.node.gpus.facts(GPU).unwrap().ce_reread_pending);
+    neighbors_held(&world);
+    assert!(!world.node.gpu_ce_needs_readonly_reread(0));
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+}
+
+/// `ce_retry_on_open` is not a host unit: the live switch is a C symbol and the engine
+/// pool is kernel state. The switch-off path must return before naming the pool, and the
+/// C open reads the CE words itself only when a re-read is needed.
+#[test]
+fn switch_off_open_does_not_touch_the_engine_pool() {
+    let kernel = include_str!("../../kernel/rmapi_node.rs");
+    let start = kernel
+        .find("unsafe fn ce_retry_on_open")
+        .expect("ce_retry_on_open");
+    let rest = &kernel[start..];
+    let end = rest
+        .find("pub extern \"C\" fn nv_rs_rmapi_attach_register_count")
+        .expect("attach register count follows the open retry");
+    let body = &rest[..end];
+    let gate = body
+        .find("if !nv_rs_nvlink_ce_live_switch()")
+        .expect("switch-off open has no early return before the engine pool");
+    let live = body
+        .find("LIVE_ENGINES")
+        .expect("live-switch path still uses the engine pool");
+    assert!(
+        gate < live,
+        "switch-off open touches the engine pool before the live-switch check"
+    );
+    let between = &body[gate..live];
+    assert!(
+        between.contains("return;"),
+        "live-switch check does not return"
+    );
+    assert!(
+        !between.contains("needs_reread") && !between.contains("gpu_ce_needs_readonly_reread"),
+        "switch-off open still reaches the engine pool when a re-read is needed"
+    );
+
+    let c = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+    let helper = c
+        .find("static void nv_rs_rmapi_read_ce_registers")
+        .expect("C open has no CE-only register read");
+    let helper_end = c[helper..]
+        .find("static int nv_rs_rmapi_gpu_open_index")
+        .expect("gpu open follows the CE register read");
+    let helper_body = &c[helper..helper + helper_end];
+    let needs = helper_body
+        .find("!nv_rs_rmapi_gpu_needs_ce_reread")
+        .expect("CE re-read is not gated");
+    let read = helper_body
+        .find("node->read32(node->cookie")
+        .expect("CE re-read does not use the adapter BAR reader");
+    let hand = helper_body
+        .find("nv_rs_rmapi_gpu_ce_reread(")
+        .expect("CE words are not handed to Rust");
+    assert!(needs < read && read < hand);
+    for (open, end, arg) in [
+        (
+            "static int nv_rs_rmapi_gpu_open_index",
+            "static int nv_rs_rmapi_gpu_open_file",
+            "nv_rs_rmapi_read_ce_registers(node, gpu)",
+        ),
+        (
+            "int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)\n{",
+            "void nv_rs_rmapi_kernel_close_gpu",
+            "nv_rs_rmapi_read_ce_registers(node, (u32)minor)",
+        ),
+    ] {
+        let start = c.find(open).expect(open);
+        let rest = &c[start..];
+        let end = rest.find(end).expect(end);
+        let window = &rest[..end];
+        let attach = window
+            .find("nv_rs_rmapi_read_attach_registers")
+            .expect("attach registers");
+        let ce = window.find(arg).expect(arg);
+        assert!(attach < ce, "{open} reads CE registers before attach");
+        assert!(
+            window[ce..].contains("mutex_unlock(&nv_rs_rmapi_lock)"),
+            "{open} reads CE registers without the node lock"
+        );
+    }
 }
