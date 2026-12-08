@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
@@ -2342,8 +2343,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
         }
-        Err(_) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0) };
+        Err(error) => {
+            // The pack is the ACR/HS image. RM queries still run without it, so
+            // the open continues; GSP firmware aborts because that image is the RM.
+            let errno = match error {
+                firmware_pack::Error::Request(code) => *code,
+                firmware_pack::Error::Format(_) => -22,
+            };
+            let what = profile.id.missing_firmware_log();
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0);
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
+            }
         }
     }
 
