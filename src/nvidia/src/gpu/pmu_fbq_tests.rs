@@ -17,6 +17,9 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    /// When set, the next injected reply uses this sequence instead of the
+    /// last posted command's (a late reply for a cancelled request).
+    reply_sequence: Option<u8>,
 }
 
 impl Model {
@@ -28,6 +31,7 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            reply_sequence: None,
         }
     }
 
@@ -146,7 +150,10 @@ impl Io for Model {
         };
         let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
         let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
-        let sequence = self.surface[start + 0xb];
+        let sequence = self
+            .reply_sequence
+            .take()
+            .unwrap_or(self.surface[start + 0xb]);
         self.surface[start + 0x18] = 0;
         self.surface[start + 0x19] = reply.4;
         self.surface[start + 0x24] = 0x77;
@@ -749,4 +756,103 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         Err(NvStatus(0x40))
     );
     assert!(!transport2.last_execute_published());
+}
+
+fn command_free(transport: &Transport) -> u32 {
+    transport
+        .memory
+        .as_ref()
+        .map(CommandMemory::largest_free_bytes)
+        .unwrap_or(0)
+}
+
+fn hshub_update() -> [u8; 0x20] {
+    let mut rpc = [0u8; 0x20];
+    rpc[1] = UNIT_INIT;
+    rpc[2] = 0x09;
+    rpc
+}
+
+fn inject_reply(model: &mut Model, sequence: u8, number: u16) {
+    let tail = model.registers[&MSGQ_TAIL];
+    let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+    model.surface[at..at + MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&reply_message(sequence, (1, tail, number, 0, 0, 0, 4)));
+    model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+}
+
+fn timed_out_transport() -> (Model, Transport, u32) {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.checks = vec![0x65];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    assert_eq!(transport.pending, None);
+    (model, transport, before)
+}
+
+/// `_nv052441rm` at 0xa06e6a: a 0x65 reply wait cancels the sequence
+/// (`_nv028625rm`) and returns 0x65 without marking the transport failed.
+#[test]
+fn a_reply_timeout_cancels_the_sequence_and_keeps_command_memory() {
+    let (_model, transport, before) = timed_out_transport();
+    assert!(!transport.has_failed());
+    assert!(command_free(&transport) < before);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+}
+
+/// `_nv052433rm` at 0xa07689: a reply whose sequence is phase 3 runs
+/// `_nv028653rm` then `_nv028656rm` and does not copy into the caller's
+/// buffer (the waiter already returned).
+#[test]
+fn a_late_reply_after_timeout_releases_memory_without_copying() {
+    let (mut model, mut transport, before) = timed_out_transport();
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.cancelled_offset(1), None);
+}
+
+/// `_nv052461rm` after a timeout: the next post is a new sequence, not
+/// `INVALID_STATE`. The HSHUB update (`unit=0x0f, func=9`) is the caller
+/// that #428 saw refused.
+#[test]
+fn hshub_rpc_after_a_timeout_is_not_refused() {
+    let (mut model, mut transport, _) = timed_out_transport();
+    model.passes = 0;
+    model.replies = vec![(2, 1, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert!(!transport.has_failed());
+}
+
+/// A late reply that arrives while a later RPC is waiting must retire the
+/// cancelled slot and leave the new request pending until its own reply.
+#[test]
+fn a_late_reply_during_a_later_wait_does_not_complete_the_new_request() {
+    let (mut model, mut transport, before) = timed_out_transport();
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4), (2, 2, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    rpc[4] = 0xaa;
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), before);
+    assert_ne!(rpc[4], 0xaa);
+}
+
+/// `_nv028648rm` searches from last+1 and skips a non-free slot, so a wrap
+/// back onto a cancelled sequence does not reuse it.
+#[test]
+fn sequence_allocation_skips_a_cancelled_slot() {
+    let (mut model, mut transport, _) = timed_out_transport();
+    transport.last_sequence = 0;
+    model.passes = 0;
+    model.replies = vec![(2, 1, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.element(1)[0xb], 2);
 }

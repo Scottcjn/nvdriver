@@ -31,9 +31,12 @@
 //! Not reproduced, and refused when met: a reply for an unknown sequence, a
 //! message with unit 0 or with a length the original never gets past (it
 //! reads the same element again without end), command memory that is not
-//! immediately available, the callback form of a request and anything after
-//! a request timed out.  The outer `Err` is a provider failure or one of
-//! these refusals; the inner status is what the original returns.
+//! immediately available, and the callback form of a request.  A reply wait
+//! of 0x65 cancels that sequence (`_nv028625rm`) and keeps its command
+//! memory; a later request is a new sequence, and a late reply for the
+//! cancelled one retires the slot without copying to the expired waiter.
+//! The outer `Err` is a provider failure or one of these refusals; the inner
+//! status is what the original returns.
 use super::{
     pmu_command_memory::{Allocation, CommandMemory},
     pmu_events, pmu_irq_service,
@@ -344,6 +347,17 @@ pub struct Transport {
     /// Messages whose number or checksum the original would report.
     pub irregular_messages: u32,
     pending: Option<Pending>,
+    /// Sequences `_nv028625rm` cancelled after a 0x65 wait (bit i = sequence i).
+    /// Firmware still owns that reservation until a late reply runs
+    /// `_nv028653rm` / `_nv028656rm`.
+    cancelled_mask: u64,
+    /// Heap offsets for cancelled sequences, packed as (sequence, offset).
+    /// Stock has 64 slots; eight outstanding timed-out requests is enough
+    /// for the shared transport (a ninth still sets the mask so the id is
+    /// not reused, and its heap is held until `shut_down`).
+    cancelled_seq: [u8; 8],
+    cancelled_off: [u16; 8],
+    cancelled_n: u8,
     /// The region command was accepted (OBJACR+37d).
     region_sent: bool,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
@@ -375,6 +389,10 @@ impl Default for Transport {
             next_number: 1,
             irregular_messages: 0,
             pending: None,
+            cancelled_mask: 0,
+            cancelled_seq: [0; 8],
+            cancelled_off: [0; 8],
+            cancelled_n: 0,
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
@@ -410,11 +428,32 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn cancelled_bit(sequence: u8) -> Option<u64> {
+        (sequence < SEQUENCES).then_some(1u64 << sequence)
+    }
+
+    /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
+    #[cfg(test)]
+    fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
+        let bit = Self::cancelled_bit(sequence)?;
+        if self.cancelled_mask & bit == 0 {
+            return None;
+        }
+        let n = usize::from(self.cancelled_n).min(self.cancelled_seq.len());
+        self.cancelled_seq
+            .get(..n)?
+            .iter()
+            .position(|held| *held == sequence)
+            .and_then(|index| self.cancelled_off.get(index).copied())
+    }
+
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
     pub fn shut_down(&mut self) {
         self.ready = false;
         self.pending = None;
+        self.cancelled_mask = 0;
+        self.cancelled_n = 0;
         self.memory = None;
     }
 
@@ -546,7 +585,19 @@ impl Transport {
             let (sequence, flags) = (self.message[0x14], self.message[0x15]);
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
-                _ => return Err(NOT_SUPPORTED),
+                _ => {
+                    // Phase 3 (`_nv052433rm` 0xa07689): retire without
+                    // copying into the caller's buffer.
+                    if let Some(offset) = self.take_cancelled(sequence) {
+                        if let Some(memory) = self.memory.as_mut() {
+                            memory
+                                .release(u32::from(offset))
+                                .map_err(|_| INVALID_STATE)?;
+                        }
+                        continue;
+                    }
+                    return Err(NOT_SUPPORTED);
+                }
             };
             // With flags bit 1 the original copies 0x10 bytes into a buffer
             // of its own: the caller's request keeps what was posted.
@@ -659,8 +710,10 @@ impl Transport {
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
+        let Some(sequence) = self.next_sequence() else {
+            return Ok(NO_MEMORY);
+        };
         let mut timeout = io.timeout_start()?;
-        let sequence = (self.last_sequence + 1) % SEQUENCES;
         let heap_bytes = (request.len().saturating_add(scratch_bytes) + 0x17) & !3;
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
@@ -696,17 +749,81 @@ impl Transport {
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
-        self.pending = None;
+        let pending = self.pending.take();
         let status = waited?;
         if status != NvStatus::OK {
-            // The original cancels the sequence and keeps the PMU's memory.
-            self.failed = true;
+            // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
+            // (0xa07258) returns 0x65 without a transport-wide failed flag.
+            if let Some(pending) = pending {
+                self.cancel_published(pending);
+            }
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
             NvStatus(0x2a) => NOT_SUPPORTED,
             status => status,
         })
+    }
+
+    fn sequence_in_use(&self, sequence: u8) -> bool {
+        self.pending
+            .is_some_and(|pending| pending.sequence == sequence)
+            || Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_mask & bit != 0)
+    }
+
+    /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
+    /// any slot that is not free (including phase 3).
+    fn next_sequence(&self) -> Option<u8> {
+        let mut sequence = self.last_sequence;
+        for _ in 0..SEQUENCES {
+            sequence = (sequence + 1) % SEQUENCES;
+            if !self.sequence_in_use(sequence) {
+                return Some(sequence);
+            }
+        }
+        None
+    }
+
+    fn take_cancelled(&mut self, sequence: u8) -> Option<u16> {
+        let bit = Self::cancelled_bit(sequence)?;
+        if self.cancelled_mask & bit == 0 {
+            return None;
+        }
+        self.cancelled_mask &= !bit;
+        let n = usize::from(self.cancelled_n).min(self.cancelled_seq.len());
+        let index = self
+            .cancelled_seq
+            .get(..n)?
+            .iter()
+            .position(|held| *held == sequence)?;
+        let offset = *self.cancelled_off.get(index)?;
+        let last = n.checked_sub(1)?;
+        let last_seq = *self.cancelled_seq.get(last)?;
+        let last_off = *self.cancelled_off.get(last)?;
+        if let (Some(seq_slot), Some(off_slot)) = (
+            self.cancelled_seq.get_mut(index),
+            self.cancelled_off.get_mut(index),
+        ) {
+            *seq_slot = last_seq;
+            *off_slot = last_off;
+        }
+        self.cancelled_n = last as u8;
+        Some(offset)
+    }
+
+    fn cancel_published(&mut self, pending: Pending) {
+        let Some(bit) = Self::cancelled_bit(pending.sequence) else {
+            return;
+        };
+        self.cancelled_mask |= bit;
+        let n = usize::from(self.cancelled_n);
+        if let (Some(seq_slot), Some(off_slot)) =
+            (self.cancelled_seq.get_mut(n), self.cancelled_off.get_mut(n))
+        {
+            *seq_slot = pending.sequence;
+            *off_slot = pending.heap_offset;
+            self.cancelled_n = self.cancelled_n.saturating_add(1);
+        }
     }
 
     /// The wait of `execute_on` for the reply of the pending request.
