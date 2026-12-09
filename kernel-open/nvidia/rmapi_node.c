@@ -116,10 +116,6 @@ extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
-extern u32 nv_rs_rmapi_ce_register_count(void);
-extern u32 nv_rs_rmapi_ce_register(u32 index);
-extern bool nv_rs_rmapi_gpu_needs_ce_reread(void *node, u32 minor);
-extern int nv_rs_rmapi_gpu_ce_reread(void *node, u32 minor, const u32 *values, u32 count);
 struct nv_rs_rmapi_cpu_info {
     u32 cpu_type;
     u32 capabilities;
@@ -641,8 +637,6 @@ struct nv_rs_rmapi_gpu_node {
 };
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 #define NV_RS_RMAPI_ATTACH_REGISTERS 48
-/* Ceiling for the eleven kernel_ce::REGISTERS words; the Rust side reports the count. */
-#define NV_RS_RMAPI_CE_REGISTERS 16
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
@@ -7807,23 +7801,6 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
     nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
 }
 
-/* The eleven PCE-LCE words only (0x104040..0x104060, 0x104034, 0x104038). A later open
- * reads them when the attach-time copy-engine map did not answer, through the same BAR
- * reader. Nothing else is read and nothing is written. Caller holds nv_rs_rmapi_lock. */
-static void nv_rs_rmapi_read_ce_registers(struct nv_rs_rmapi_gpu_node *node, int gpu)
-{
-    u32 values[NV_RS_RMAPI_CE_REGISTERS];
-    u32 count = nv_rs_rmapi_ce_register_count(), index;
-    if (!node->read32 || count > NV_RS_RMAPI_CE_REGISTERS ||
-        !nv_rs_rmapi_gpu_needs_ce_reread(nv_rs_rmapi_state, gpu))
-        return;
-    for (index = 0; index < count; index++) {
-        if (node->read32(node->cookie, nv_rs_rmapi_ce_register(index), &values[index]))
-            return;
-    }
-    nv_rs_rmapi_gpu_ce_reread(nv_rs_rmapi_state, gpu, values, count);
-}
-
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
@@ -7861,10 +7838,8 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     mutex_lock(&nv_rs_rmapi_lock);
     result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
     context->generation = node->generation;
-    if (!result) {
+    if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
-        nv_rs_rmapi_read_ce_registers(node, gpu);
-    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -9565,10 +9540,8 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
     result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
-    if (!result) {
+    if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
-        nv_rs_rmapi_read_ce_registers(node, (u32)minor);
-    }
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
 }

@@ -19,7 +19,6 @@ use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
-use nv_rs_core::rmapi::providers::kernel_ce;
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 
@@ -1865,9 +1864,6 @@ pub(crate) unsafe fn activate_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
-            fn nv_rs_nvlink_ce_live_switch() -> bool;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -1900,17 +1896,6 @@ pub(crate) unsafe fn activate_runtime(
             golden,
             &node.classes.channels,
         );
-        {
-            // #500: bring-up may have cleared this GPU's unconfirmed CE pulses (its CE reset
-            // read back). Phase 2 below may skip the GPU, so the facts follow the cache here.
-            let engines = &*ptr::addr_of!(LIVE_ENGINES);
-            node.gpu_ce_after_bringup(
-                gpu_id,
-                &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
-                crate::pmu_bringup::gv100_ce_cache_address(pci),
-                || engines.read_ce_map(gpu_id),
-            );
-        }
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id);
@@ -1922,25 +1907,6 @@ pub(crate) unsafe fn activate_runtime(
                     }
                 }
             });
-            // #500 phase 2 preempts runlists of GPUs clients may already be using, so it runs
-            // under the node lock that serializes their submits and preempts (this thread
-            // holds nv_rs_rm_api_lock, the documented outer lock). GPUs it moved to another
-            // CE auto-config record get their attach-time CE facts re-read, or a client would
-            // be given an LCE without PCEs; so does a GPU whose last re-read failed or whose
-            // unconfirmed LCEs changed (no runlist is touched for that).
-            //
-            // Off unless `nvlink_ce_live_switch=1` (experimental, untested on NVLink
-            // hardware). Off, nothing here writes the map, so it stays the bring-up record
-            // that phase 1 read back, and the CE facts gpu_ce_after_bringup read above
-            // describe it; no unconfirmed pulse or pending restore is ever recorded.
-            if nv_rs_nvlink_ce_live_switch() {
-                nv_rs_rmapi_node_lock();
-                let ce_changes = engines.update_ce_maps(None);
-                for &(gid, changed, unconfirmed) in ce_changes.ids() {
-                    node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
-                }
-                nv_rs_rmapi_node_unlock();
-            }
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -4833,52 +4799,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => {
-                #[cfg(not(nv_rs_edu_guest))]
-                ce_retry_on_open(&mut *node, minor);
-                0
-            }
+            Ok(()) => 0,
             Err(error) => error,
-        }
-    }
-}
-
-/// #500: an open of an already started GV100 retries a phase-2 CE map pass (map write,
-/// CE pulse, runlists) when `nvlink_ce_live_switch` is set and the cache still holds an
-/// unconfirmed pulse or a pending runlist restore.
-///
-/// With the switch off this returns before the engine pool. Unknown CE facts are recovered
-/// by [`nv_rs_rmapi_gpu_ce_reread`]: the C open path reads the eleven copy-engine registers
-/// through its own BAR mapping and hands the words over while it holds the node lock. UVM
-/// may mutate the pool under `nv_rs_rm_api_lock` alone, which this function does not hold,
-/// so the switch-off path must not borrow the pool.
-///
-/// # Safety
-/// The caller holds the node lock; `node` is the live node.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn ce_retry_on_open(node: &mut Node, minor: u32) {
-    unsafe {
-        unsafe extern "C" {
-            fn nv_rs_nvlink_ce_live_switch() -> bool;
-        }
-        if !nv_rs_nvlink_ce_live_switch() {
-            return;
-        }
-        let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor) else {
-            return;
-        };
-        let engines = &*ptr::addr_of!(LIVE_ENGINES);
-        let Some(pci) = engines.by_gpu(gpu_id).map(|eng| eng.pci) else {
-            return;
-        };
-        let cache = &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE;
-        let address = crate::pmu_bringup::gv100_ce_cache_address(pci);
-        if !node.gpu_ce_open_retry(minor, cache, address, || engines.read_ce_map(gpu_id)) {
-            return;
-        }
-        let ce_changes = engines.update_ce_maps(Some(gpu_id));
-        for &(gid, changed, unconfirmed) in ce_changes.ids() {
-            node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
         }
     }
 }
@@ -4969,61 +4891,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 }
                 0
             }
-            Err(error) => error,
-        }
-    }
-}
-
-/// Number of BAR0 words a later open re-reads when the attach-time copy-engine map was
-/// unreadable (`kernel_ce::REGISTERS`: PCE2LCE `0x104040`..`0x104060`, then GRCE `0x104034`
-/// and `0x104038`). Read, never written.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_ce_register_count() -> u32 {
-    kernel_ce::REGISTERS.len() as u32
-}
-
-/// BAR0 offset of CE re-read register `index`, or `u32::MAX`.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_ce_register(index: u32) -> u32 {
-    kernel_ce::REGISTERS
-        .get(index as usize)
-        .copied()
-        .unwrap_or(u32::MAX)
-}
-
-/// Whether an open of `minor` should re-read only the copy-engine map.
-///
-/// # Safety
-/// As for `nv_rs_rmapi_gpu_open`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_needs_ce_reread(node: *mut Node, minor: u32) -> bool {
-    unsafe { valid(node) && (&*node).gpu_ce_needs_readonly_reread(minor) }
-}
-
-/// Hands over the [`nv_rs_rmapi_ce_register_count`] words read from the GPU. Re-derives only
-/// the copy-engine facts.
-///
-/// # Safety
-/// As for `nv_rs_rmapi_gpu_open`; `values` holds `count` readable words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_ce_reread(
-    node: *mut Node,
-    minor: u32,
-    values: *const u32,
-    count: u32,
-) -> i32 {
-    unsafe {
-        if !valid(node) || values.is_null() || count as usize != kernel_ce::REGISTERS.len() {
-            return EINVAL;
-        }
-        let mut words = core::mem::MaybeUninit::<[u32; kernel_ce::REGISTERS.len()]>::uninit();
-        let dst = words.as_mut_ptr().cast::<u32>();
-        for index in 0..kernel_ce::REGISTERS.len() {
-            dst.add(index).write_volatile(values.add(index).read());
-        }
-        let words = words.assume_init();
-        match (&mut *node).gpu_ce_readonly_reread(minor, &words) {
-            Ok(()) => 0,
             Err(error) => error,
         }
     }

@@ -13,9 +13,6 @@ if [ -z "${RUSTC:-}" ]; then
         RUSTC="$HOME/.cargo/bin/rustc"
     fi
 fi
-# The GR reset in-flight state a CE map pass defers on (#500), with overlapping requests.
-cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/gr-reset-ticket/fixture.c -o "$TASK_OUT/gr-reset-ticket"
-"$TASK_OUT/gr-reset-ticket"
 cc -fPIC -std=c11 -Wall -Wextra -Werror -c tests/timeout-runtime/ffi.c -o "$TASK_OUT/cpu.o"
 cc -fPIC -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
 cc -fPIC -std=c11 -pthread -Wall -Wextra -Werror -c tests/thread-state/ffi.c -o "$TASK_OUT/thread.o"

@@ -77,7 +77,6 @@ void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after);
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw);
 bool nv_rs_nvlink_enabled(void);
-bool nv_rs_nvlink_ce_live_switch(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy);
@@ -94,7 +93,6 @@ int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
 void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
-bool nv_rs_runtime_gr_reset_busy(struct nv_rs_pci *pci);
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6);

@@ -2684,12 +2684,6 @@ pub struct GpuFacts {
     pub ce: CeState,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
-    /// GV100: the LCEs whose reset pulse a #500 phase-2 CE map switch could not confirm, bit
-    /// `i` = LCE `i`. Every CE map read into `ce` (at attach or after a switch) hides them.
-    pub ce_unconfirmed: u16,
-    /// GV100: a re-read of the CE map after a #500 phase-2 switch failed and left `ce`
-    /// `Unknown`; the next phase-2 pass reads it again even if the map did not change.
-    pub ce_reread_pending: bool,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2993,8 +2987,6 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             gp104_topology: None,
-            ce_unconfirmed: 0,
-            ce_reread_pending: false,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -3105,20 +3097,6 @@ impl GpuFacts {
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
             CeState::NotLoaded | CeState::Unknown => Stage::Swept(fuse),
-        })
-    }
-    /// The class database an engine object allocation checks: [`Self::class_stage`], except
-    /// that a GV100 whose copy-engine facts are unknown (the PCE-LCE registers could not be
-    /// read, at attach or on a re-read after a bring-up or map change) offers no copy-engine
-    /// class. Which LCEs have PCEs is then not known, so none is handed out; other engines
-    /// are unaffected.
-    pub fn alloc_stage(&self) -> Option<Stage> {
-        let stage = self.class_stage()?;
-        Some(match stage {
-            Stage::Swept(fuse) if self.ce == CeState::Unknown && self.is_gv100() => {
-                Stage::Loaded(fuse, u32::MAX)
-            }
-            stage => stage,
         })
     }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
@@ -8598,7 +8576,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some((arch, stage)) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.alloc_stage().map(|s| (facts.arch(), s)))
+            .and_then(|facts| facts.class_stage().map(|s| (facts.arch(), s)))
         else {
             return status::NOT_SUPPORTED;
         };

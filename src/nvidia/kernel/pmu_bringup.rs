@@ -58,7 +58,6 @@ use crate::{
     registry::CompleteDwordRegistry,
     timeout_runtime::InitialNbsi,
 };
-use core::sync::atomic::AtomicUsize;
 use core::{ffi::c_void, hint::black_box, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -344,8 +343,8 @@ const STEP_SEC2_UNLOAD: u32 = 1 << 5;
 const STEP_GRAPHICS: u32 = 1 << 6;
 const STEP_PMU_UNLOAD: u32 = 1 << 7;
 const STEP_CLEANUP: u32 = 1 << 8;
-/// The #500 phase-1 CE map bring-up did not fail (also set when it does not apply, or the
-/// starts never reach it). A failure leaves CE0..CE8 unconfigured: the level must not report
+/// The #500 CE map bring-up did not fail (also set when it does not apply, or the starts
+/// never reach it). A failure leaves CE0..CE8 unconfigured: the level must not report
 /// completion although every other step ran.
 const STEP_CE_MAP: u32 = 1 << 9;
 const STEPS_ALL: u32 = 0x3ff;
@@ -3549,47 +3548,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
-                                // #500 phase 1: before PFIFO and the CEs come up, program the
-                                // CE auto-config record for a topology with no trained link
-                                // (record 0, or the record this GPU cached on an earlier load),
-                                // whether or not MINION booted. Stock does the same in
-                                // KernelNvlink's state load; the map follows the real peers
-                                // only after training (rmapi_engine, phase 2).
+                                // #500: before PFIFO and the CEs come up, program the CE
+                                // auto-config record for a topology with no trained link
+                                // (stock's record 0), whether or not MINION booted. Stock does
+                                // the same in KernelNvlink's state load.
                                 let mut ce_ready = true;
-                                let ce_pci = io.registers.pci_token();
-                                let ce_address = gv100_ce_cache_address(ce_pci);
-                                // Consumed on every outcome so a later GPU or a later load
-                                // does not see this attempt.
-                                let prebond = take_gv100_ce_prebond(ce_pci);
                                 match nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup(
                                     io.registers,
-                                    &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
-                                    ce_address,
                                     unsafe { nv_rs_nvlink_enabled() },
                                     nvlink_ready,
                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                 ) {
-                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {
-                                        // Prebond can have written before a later BOOT0 or
-                                        // IOCTRL read makes bring-up skip. Read the map back;
-                                        // do not rewrite it. No write from prebond: unchanged.
-                                        let record =
-                                            nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup_choice(
-                                                &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
-                                                ce_address,
-                                            )
-                                            .record();
-                                        if nv_rs_core::gpu::nvlink_gv100::gv100_ce_skipped_after_prebond(
-                                            io.registers,
-                                            prebond,
-                                            record,
-                                        )
-                                        .is_err()
-                                        {
-                                            ce_ready = false;
-                                            self.steps &= !STEP_CE_MAP;
-                                        }
-                                    }
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {}
                                     Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::FusedOff {
                                         changed,
                                     }) => {
@@ -3599,17 +3569,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::AutoConfig {
                                         choice,
-                                        cached,
                                         changed,
-                                        stored,
                                     }) => {
-                                        // Bit 1: the topology cache had no slot for the key.
                                         io.parts.notes.note(
                                             NOTE_CE_BRINGUP,
-                                            (choice.index() as u32) << 8
-                                                | cached.map_or(0xff, |c| c as u32) << 16
-                                                | u32::from(!stored) << 1
-                                                | u32::from(changed),
+                                            (choice.index() as u32) << 8 | u32::from(changed),
                                         );
                                     }
                                     Err(_) => {
@@ -3619,17 +3583,6 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         ce_ready = false;
                                         self.steps &= !STEP_CE_MAP;
                                     }
-                                }
-                                // A write that did not fit in the prebond table is not "not
-                                // written". Do not enter runtime hold on the strength of a
-                                // later bring-up result that never saw that attempt.
-                                if ce_ready
-                                    && nv_rs_core::gpu::ce_prebond_slot::gv100_ce_prebond_blocks_hold(
-                                        prebond,
-                                    )
-                                {
-                                    ce_ready = false;
-                                    self.steps &= !STEP_CE_MAP;
                                 }
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
@@ -4219,65 +4172,9 @@ fn log_hbm_outcome(
     }
 }
 
-/// Bring-up note for the #500 phase-1 CE map: bit 0 set when the map changed, bit 1 when the
-/// topology cache had no slot for the record's key, `[15:8]`
-/// the auto-config record, `[23:16]` the record the cache matched (0xff none, or 0xff with
-/// record bits 0 for the fused-off record-0 path).
+/// Bring-up note for the #500 CE map: bit 0 set when the map changed, `[15:8]` the auto-config
+/// record; `0x00ff_0000` marks the fused-off record-0 path.
 const NOTE_CE_BRINGUP: u32 = 0x4345_0001;
-
-/// Attempted prebond outcomes, one slot per registered GPU. Not part of the topology cache.
-/// [`Gv100CePrebond::NotWritten`] is the absence of a slot, not a stored kind.
-static GV100_CE_PREBOND: [nv_rs_core::gpu::ce_prebond_slot::Gv100CePrebondSlot;
-    crate::gpu_registry::MAX_GPUS] = [const {
-    nv_rs_core::gpu::ce_prebond_slot::Gv100CePrebondSlot::empty()
-}; crate::gpu_registry::MAX_GPUS];
-/// PCI functions whose attempted outcome did not fit in [`GV100_CE_PREBOND`].
-/// [`take_gv100_ce_prebond`] reports those as [`Gv100CePrebond::Unstored`].
-static GV100_CE_PREBOND_LOST: [AtomicUsize; crate::gpu_registry::MAX_GPUS] =
-    [const { AtomicUsize::new(0) }; crate::gpu_registry::MAX_GPUS];
-
-/// Drop any note for `pci` left by a start the CE step did not consume.
-pub(crate) fn clear_gv100_ce_prebond(pci: *mut c_void) {
-    nv_rs_core::gpu::ce_prebond_slot::clear_gv100_ce_prebond(
-        &GV100_CE_PREBOND,
-        &GV100_CE_PREBOND_LOST,
-        pci as usize,
-    );
-}
-
-/// Records an attempted `outcome` for `pci` until [`take_gv100_ce_prebond`].
-/// [`Gv100CePrebond::NotWritten`] stores nothing.
-pub(crate) fn note_gv100_ce_prebond(
-    pci: *mut c_void,
-    outcome: nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond,
-) -> nv_rs_core::gpu::ce_prebond_slot::Gv100CePrebondNote {
-    nv_rs_core::gpu::ce_prebond_slot::note_gv100_ce_prebond(
-        &GV100_CE_PREBOND,
-        &GV100_CE_PREBOND_LOST,
-        pci as usize,
-        outcome,
-    )
-}
-
-/// The note [`note_gv100_ce_prebond`] stored for `pci`, then freed.
-/// No note (or a null token) is [`Gv100CePrebond::NotWritten`].
-/// A lost attempt is [`Gv100CePrebond::Unstored`].
-pub(crate) fn take_gv100_ce_prebond(
-    pci: *mut c_void,
-) -> nv_rs_core::gpu::nvlink_gv100::Gv100CePrebond {
-    nv_rs_core::gpu::ce_prebond_slot::take_gv100_ce_prebond(
-        &GV100_CE_PREBOND,
-        &GV100_CE_PREBOND_LOST,
-        pci as usize,
-    )
-}
-
-/// The `GV100_CE_TOPOLOGY_CACHE` address of `pci` (`None` when the PCI function is unknown).
-pub(crate) fn gv100_ce_cache_address(pci: *mut c_void) -> Option<u32> {
-    let (mut dom, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-    unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-        .then(|| nv_rs_core::gpu::nvlink_gv100::gv100_ce_pci_address(dom, bus, dev, func))
-}
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
