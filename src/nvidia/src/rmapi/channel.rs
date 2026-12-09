@@ -54,6 +54,8 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
+pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
@@ -817,6 +819,11 @@ pub trait Engine {
         self.address_space_active(gpu)
     }
 
+    /// Confirms retirement of this exact address-space instance.
+    fn space_retired(&self, _gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        false
+    }
+
     /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
     /// new map attempt.
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
@@ -1394,6 +1401,14 @@ pub struct ShareRequest<'a> {
     pub params: &'a mut [u8],
 }
 
+/// Process/client isolation key for channel-id block partitioning (`owner_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolationId(pub u64);
+
+/// RM control-file owner token pinned by `rmapi_node.c` for Pascal BAR1 USERD blocks (#833).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserdFileOwner(pub u64);
+
 pub struct ChannelRequest<'a> {
     pub class: u32,
     pub client: u32,
@@ -1408,9 +1423,11 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
-    pub owner: u64,
+    /// Isolation id of the caller's channel ids (`pid`/process isolation key used by `owner_of`).
+    pub owner: IsolationId,
+    /// RM control file owner token passed to `Engine::userd_block_available` so Pascal BAR1
+    /// USERD block checks compare against the same control-file key pinned by `rmapi_node.c` (#833).
+    pub userd_owner: UserdFileOwner,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1531,7 +1548,8 @@ impl<A: RmAlloc> Table<A> {
     fn allocate_channel_id(
         &self,
         gpu: u32,
-        owner: u64,
+        owner: IsolationId,
+        userd_owner: UserdFileOwner,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
@@ -1539,12 +1557,12 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, owner)
+            let foreign = !engine.userd_block_available(gpu, block, userd_owner.0)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && owner_of(channel.client) != Some(owner)
+                        && owner_of(channel.client) != Some(owner.0)
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -1827,6 +1845,8 @@ impl<A: RmAlloc> Table<A> {
 
     /// 0xc36f `NV_CHANNEL_ALLOC_PARAMS` (368 bytes). `owner_of` gives the isolation id of
     /// a client (the file it was allocated through).
+    // Out of line, like `object_alloc`: inlined into `construct` it breaks the 1024-byte stack bound.
+    #[inline(never)]
     pub fn channel_alloc(
         &mut self,
         engine: &mut dyn Engine,
@@ -2057,9 +2077,14 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) =
-            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
-        else {
+        let Some(id) = self.allocate_channel_id(
+            request.gpu,
+            request.owner,
+            request.userd_owner,
+            &kernel,
+            owner_of,
+            engine,
+        ) else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
@@ -2533,7 +2558,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2544,7 +2569,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2560,8 +2585,11 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GP104 advertises these classes, but has no supported video constructor.
-        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+        // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        if matches!(
+            request.class,
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+        ) {
             return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.

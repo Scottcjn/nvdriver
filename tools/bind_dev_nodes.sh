@@ -75,7 +75,8 @@ unbind_one() {
 case "$MODE" in
     --bind)
         if { [ -d /sys/module/nvidia ] && [ ! -L /sys/module/nvidia ]; } \
-            || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+            || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
+            || [ -d /sys/module/nvidia_drm ]; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -146,6 +147,14 @@ case "$MODE" in
         ;;
     --unbind)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+            # A shell glob also matches suffixes such as nvidia0-backup.
+            case "${dst##*/}" in
+                nvidiactl|nvidia-uvm|nvidia-modeset|nvidia0) ;;
+                nvidia[1-9]*)
+                    case "${dst##*/nvidia}" in *[!0-9]*) continue ;; esac
+                    ;;
+                *) continue ;;
+            esac
             [ -e "$dst" ] || continue
             unbind_one "$dst"
         done

@@ -107,7 +107,10 @@ extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *p
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
-                               struct nv_rs_rmapi_write *writes, u32 *write_count);
+                               struct nv_rs_rmapi_write *writes, u32 *write_count,
+                               u32 *build_major);
+extern size_t nv_rs_rmapi_reserve_build_version(void);
+extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -224,6 +227,27 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+
+/* PID identity and lifetime wrappers for the Rust build-version table. */
+struct pid *nv_rs_rmapi_current_tgid(bool retain);
+struct pid *nv_rs_rmapi_current_tgid(bool retain)
+{
+    struct pid *tgid = task_tgid(current);
+
+    return retain ? get_pid(tgid) : tgid;
+}
+
+bool nv_rs_rmapi_tgid_alive(struct pid *tgid);
+bool nv_rs_rmapi_tgid_alive(struct pid *tgid)
+{
+    bool alive;
+
+    rcu_read_lock();
+    alive = pid_task(tgid, PIDTYPE_TGID) != NULL;
+    rcu_read_unlock();
+    return alive;
+}
+
 /* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
  * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: this lock, then the UVM
  * lock. This lock is held across pin_user_pages (mmap_lock) and the UVM lock is taken under mmap_lock (the UVM .mmap
@@ -261,6 +285,35 @@ static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
+
+#ifndef NV_RS_PCI_TEST_EDU
+/* RUSD: the 620-layout shadows of GSP-RM 580 buffers that 0xde objects map are refreshed from
+ * GSP-RM's page at the poll interval (gsp_route::rusd_refresh) while any is mapped. */
+extern u32 nv_rs_rusd_refresh(void *node);
+static atomic_t nv_rs_rusd_stopping = ATOMIC_INIT(0);
+static void nv_rs_rusd_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rusd_work, nv_rs_rusd_work_fn);
+
+/* Rust side, nv_rs_rmapi_lock held; a pending refresh keeps its time. */
+void nv_rs_rusd_schedule(u32 ms);
+void nv_rs_rusd_schedule(u32 ms)
+{
+    if (!atomic_read(&nv_rs_rusd_stopping))
+        schedule_delayed_work(&nv_rs_rusd_work, msecs_to_jiffies(ms));
+}
+
+static void nv_rs_rusd_work_fn(struct work_struct *work)
+{
+    u32 ms = 0;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_rusd_stopping))
+        ms = nv_rs_rusd_refresh(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (ms)
+        nv_rs_rusd_schedule(ms);
+}
+#endif
 
 static int gpu_nice_auto = 1;
 static int gpu_desktop_boost = 1;
@@ -715,7 +768,7 @@ void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned);
 void nv_rs_alloc_reg_release_charge(u64 charge, bool user_pinned);
 /* A record's own map charge first, a fresh admission for the rest: false when the rest does not fit, leaving the
  * record's reservation untouched. */
-bool nv_rs_alloc_reg_charge_map(void *alloc_ptr, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
+bool nv_rs_alloc_reg_charge_map(u64 token, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
                                 u64 mem_max, u64 *out_taken);
 /* A map charge that never reached a map: what the record named by `token` had reserved for it goes back to that
  * reservation, or to the budget when the record is gone. A token and not the record's address: the map outlives the
@@ -1362,11 +1415,15 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
+    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
                nv_rs_runtime_engines() ? 1u : 0u,
                nv_rs_live_pci_irq() ? 1u : 0u,
                nv_rs_dyn_bar1_p2p() ? 1u : 0u,
                nv_rs_unlock_ada_tensor() ? 1u : 0u,
+               nv_rs_unlock_nvenc_sessions() ? 1u : 0u,
+               nv_rs_disable_cuda_p2() ? 1u : 0u,
+               nv_rs_gpc_clk_offset_mhz(),
+               nv_rs_mem_clk_offset_mhz(),
                nv_rs_disable_ecc() ? 1u : 0u,
                nv_rs_unpriv_profiling() ? 1u : 0u,
                nv_rs_idle_pstate() ? 1u : 0u,
@@ -2176,6 +2233,30 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
         (void)nv_rs_pci_widen_dma(pci, bits);
         nv_rs_pci_put(pci);
     }
+}
+
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_pci *pci = NULL;
+    bool revoked = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            if (nv_rs_rmapi_gpu_nodes[i].owner)
+                pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pci) {
+        revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
+        nv_rs_pci_put(pci);
+    }
+    return revoked;
 }
 
 /* The pages the encoded addresses of a per-device DMA map occupy: one 8-byte address per page, so one page of the
@@ -6060,7 +6141,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
          * read. */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -6410,7 +6491,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
          * reservation covers its first map (nv_rs_alloc_reg_charge_map). */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -8352,6 +8433,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_request request;
     struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
+    size_t build_reservation = SIZE_MAX;
     void __user *user;
     u8 top_buf[96];
     u8 params_buf[192];
@@ -8359,7 +8441,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u64 address = 0, owner = context->owner, file_owner = context->owner;
     u64 nested_in = 0, nested_out = 0;
     size_t length = 0, nested_len = 0;
-    u32 write_count = 0, index;
+    u32 write_count = 0, index, build_major = 0;
+    bool reply_copied = true;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     bool owner_resolved = false;
     struct nv_rs_rmapi_access access = { 0 };
@@ -8536,7 +8619,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
+                                 nested, nested_len, writes, &write_count, &build_major);
+    /* Reserve storage before userspace can see a successful version reply. */
+    if (build_major) {
+        build_reservation = nv_rs_rmapi_reserve_build_version();
+        if (build_reservation == SIZE_MAX)
+            result = -ENOMEM;
+    }
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -8549,6 +8638,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 #endif
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
     }
+    if (build_major && result)
+        goto out;
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
                             request.command, request.size, result);
@@ -8588,24 +8679,35 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         const void *src = writes[index].use_inline ? writes[index].inline_data : writes[index].data;
         if (copy_to_user(u64_to_user_ptr(writes[index].address), src,
                          writes[index].length)) {
+            reply_copied = false;
             nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
+    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
+        reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
-    if (length && copy_to_user(u64_to_user_ptr(address), params, length))
+    }
+    if (length && copy_to_user(u64_to_user_ptr(address), params, length)) {
+        reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+    }
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
         result = -EFAULT;
+        reply_copied = false;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
     }
 out:
+    if (build_reservation != SIZE_MAX) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_finish_build_version(build_reservation, reply_copied ? build_major : 0);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
     kvfree(nested);
     if (params && params != params_buf)
         kvfree(params);
@@ -9385,8 +9487,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+    if (owner) {
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        if (stop_err && dev)
+            dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
+                     stop_err);
+    }
     if (dev) {
         nv_rs_rmapi_allocs_unmap_dev(dev);
         nv_rs_uvm_unmap_gpu_dev(dev);
@@ -9776,6 +9882,12 @@ int nv_rs_rmapi_node_init(void)
     return result;
 }
 
+bool nv_rs_rmapi_owns_standard_nodes(void)
+{
+    return (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered) ||
+           (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
+}
+
 void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
@@ -9785,6 +9897,8 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    atomic_set(&nv_rs_rusd_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_rusd_work);
 #endif
     {
         unsigned long flags;

@@ -424,6 +424,7 @@ typedef struct {
     fn_cuvidUnmapVideoFrame64 p_unmapFrame;
     unsigned int width;
     unsigned int height;
+    int expected_codec;
     int seq_count;
     int dec_count;
     int disp_count;
@@ -437,6 +438,16 @@ static int cb_sequence(void *user, CUVIDEOFORMAT_L *fmt) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !fmt || !st->p_createDec) return 0;
     st->seq_count++;
+    if (fmt->codec != st->expected_codec ||
+        fmt->coded_width != FRAME_W || fmt->coded_height != FRAME_H ||
+        fmt->chroma_format != CUDA_VIDEO_CHROMA_420 ||
+        fmt->bit_depth_luma_minus8 != 0 || fmt->bit_depth_chroma_minus8 != 0) {
+        fprintf(stderr, "Unexpected NVDEC sequence: codec=%d size=%ux%u chroma=%d depth=%u/%u\n",
+                fmt->codec, fmt->coded_width, fmt->coded_height, fmt->chroma_format,
+                8u + fmt->bit_depth_luma_minus8, 8u + fmt->bit_depth_chroma_minus8);
+        st->last_err = -5;
+        return 0;
+    }
     st->width = fmt->coded_width;
     st->height = fmt->coded_height;
     if (!st->dec) {
@@ -482,6 +493,35 @@ static int cb_decode(void *user, void *pic_params) {
     return 1;
 }
 
+static uint8_t synthetic_luma(uint32_t x, uint32_t y, uint32_t width, uint32_t frame) {
+    uint32_t block = (((x + frame * 16u) >> 4) ^ ((y + frame * 8u) >> 4)) & 1u;
+    uint32_t value = 32u + (x * 120u) / width + (block ? 64u : 0u);
+    return (uint8_t)(value > 235u ? 235u : value);
+}
+
+/* A lossy decoder can change individual pixels. Identify the moving pattern
+ * by its nearest input frame over the active luma plane, ignoring pitch padding. */
+static int closest_synthetic_frame(const uint8_t *image, unsigned int pitch) {
+    uint64_t best_error = UINT64_MAX;
+    int best_frame = -1;
+    for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
+        uint64_t error = 0;
+        for (unsigned int y = 0; y < FRAME_H; ++y) {
+            for (unsigned int x = 0; x < FRAME_W; ++x) {
+                int diff = (int)image[(size_t)y * pitch + x] - synthetic_luma(x, y, FRAME_W, frame);
+                error += (unsigned int)(diff * diff);
+            }
+        }
+        if (error < best_error) {
+            best_error = error;
+            best_frame = (int)frame;
+        } else if (error == best_error) {
+            best_frame = -1;
+        }
+    }
+    return best_frame;
+}
+
 static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !st->dec || !disp) return 1;
@@ -521,6 +561,13 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
+    int nearest = st->width == FRAME_W && st->height == FRAME_H ? closest_synthetic_frame(host, pitch) : -1;
+    if (nearest != st->disp_count) {
+        fprintf(stderr, "NVDEC display slot %d does not match its input frame (nearest=%d)\n", st->disp_count, nearest);
+        free(host);
+        st->last_err = -6;
+        return 0;
+    }
     /* Hash only the active W x (H * 3 / 2) NV12 pixels (row-by-row, pitch-independent) */
     for (unsigned int y = 0; y < st->height; y++) {
         st->yuv_hash = fnv1a_update(st->yuv_hash, host + (size_t)y * pitch, st->width);
@@ -543,9 +590,7 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
     for (uint32_t y = 0; y < h; y++) {
         uint8_t *row = dst + (size_t)y * pitch;
         for (uint32_t x = 0; x < w; x++) {
-            uint32_t blk = (((x + frame_idx * 16u) >> 4) ^ ((y + frame_idx * 8u) >> 4)) & 1u;
-            uint32_t v = 32u + ((x * 120u) / w) + (blk ? 64u : 0u);
-            row[x] = (uint8_t)(v > 235u ? 235u : v);
+            row[x] = synthetic_luma(x, y, w, frame_idx);
         }
     }
     uint8_t *uv = dst + (size_t)h * pitch;
@@ -694,7 +739,7 @@ int main(int argc, char **argv) {
             if (enc_open_rc == 0 && enc) {
                 NV_ENC_PRESET_CONFIG_L pc;
                 memset(&pc, 0, sizeof(pc));
-                pc.version = NVENC_STRUCT_VER(4);
+                pc.version = NVENC_STRUCT_VER(4) | (1u << 31); /* NV_ENC_PRESET_CONFIG_VER */
                 pc.presetCfg.version = NVENC_STRUCT_VER(7) | (1u << 31);
                 NV_GUID chosen_preset = GUID_PRESET_P4;
                 if (p_presetEx) {
@@ -833,6 +878,7 @@ int main(int argc, char **argv) {
     void *libcuvid = dlopen("libnvcuvid.so.1", RTLD_NOW);
     DecodeState dst;
     memset(&dst, 0, sizeof(dst));
+    dst.expected_codec = cuvid_codec;
     dst.yuv_hash = fnv1a_init();
     int parser_create_rc = -1, parse_rc = -1, parse_eos_rc = -1;
 

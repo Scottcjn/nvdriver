@@ -40,6 +40,8 @@ struct nv_rs_rmapi_gpu_desc {
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+/* Query after RM node initialization, before publishing UVM compatibility names. */
+bool nv_rs_rmapi_owns_standard_nodes(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -66,6 +68,12 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_engine_events_later(void);
+#else
+static inline void nv_rs_rmapi_engine_events_later(void) {}
+#endif
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);

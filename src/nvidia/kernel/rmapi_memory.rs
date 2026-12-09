@@ -190,19 +190,23 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
-        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v`: the identity
-        // window starts at the base it returned (the instance-block/mailbox
-        // area below it is reserved), so a VRAM offset becomes the aperture
-        // offset `base + offset` before the OS helpers add
-        // `pci_resource_start(bar1)`. A guest/GSP path without a window has
-        // base 0 and keeps the plain offset.
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
+        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v` for `v < identity_bytes`:
+        // the identity window starts at `base` (the instance-block/mailbox area below it
+        // is reserved) and ends at `base + identity_bytes` (on 256 MiB BAR1 boards, the
+        // top 2 MiB of the PCI BAR is sparse). Check `[offset, offset + length)` against
+        // `identity_bytes` when a runtime-managed identity window is active; guest/legacy/
+        // GSP paths have `identity_bytes == 0` and keep their existing checks unchanged.
+        let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+            offset,
+            length,
+            super::bar1_identity_base(gpu),
+            super::bar1_identity_bytes(gpu),
+        )
+        .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
             .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
         {
@@ -420,14 +424,15 @@ impl OsMemory for KernelOs {
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
+        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            let id_bytes = super::bar1_identity_bytes(gpu);
             let doorbell = crate::gsp_route::bar1_doorbell(gpu);
             for ext in extents {
                 if ext.last < ext.base {
@@ -436,10 +441,10 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = ext
-                    .base
-                    .checked_add(bar1_base)
-                    .ok_or(status::INVALID_ADDRESS)?;
+                let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+                    ext.base, seg_len, bar1_base, id_bytes,
+                )
+                .ok_or(status::INVALID_ADDRESS)?;
                 let bar1_end = bar1_offset
                     .checked_add(seg_len)
                     .ok_or(status::INVALID_ADDRESS)?;
@@ -877,7 +882,7 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_charge(charge: u64, user_pinned
 /// (`AllocLedger::charge_map`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
-    alloc_ptr: *mut c_void,
+    token: u64,
     pages: u64,
     user_pinned: bool,
     pool_pages: u64,
@@ -885,14 +890,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
     mem_max: u64,
     out_taken: *mut u64,
 ) -> bool {
-    if alloc_ptr.is_null() {
+    if token == 0 {
         return false;
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     let Some(taken) = ledger.charge_map(
         slots.as_mut_slice(),
-        alloc_ptr as usize,
+        token,
         pages,
         user_pinned,
         pool_pages,
@@ -1313,6 +1318,23 @@ pub unsafe extern "C" fn nv_rs_dma_reg_entry_at(
     true
 }
 
+/// Takes a record removed from the DMA map ledger off the live counters and returns its `dm_ptr`, or null when
+/// nothing was removed.
+fn retire_dma_record(rec: Option<DmaMapRecord>) -> *mut c_void {
+    match rec {
+        Some(rec) => {
+            unsafe {
+                DMA_MAP_COUNT -= 1;
+                if rec.needs_sync {
+                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
+                }
+            }
+            rec.dm_ptr as *mut c_void
+        }
+        None => ptr::null_mut(),
+    }
+}
+
 /// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_remove(
@@ -1321,57 +1343,24 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::remove_record(
+    retire_dma_record(DmaMapLedger::remove_record(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    ) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    match DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize) {
-        Some(rec) => {
-            unsafe {
-                DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
-                    DMA_MAP_NEEDS_SYNC_COUNT -= 1;
-                }
-            }
-            rec.dm_ptr as *mut c_void
-        }
-        None => ptr::null_mut(),
-    }
+    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
 }
 
 #[unsafe(no_mangle)]

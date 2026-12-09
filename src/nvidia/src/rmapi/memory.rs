@@ -27,6 +27,7 @@
 //! implementation notes (section 10): explicitly non-contiguous video memory and the
 //! non-contiguous fallback, CPU mappings of video memory (BAR1), requests with compression
 //! or depth attributes.
+use super::mem_mapper::ObjectIdentities;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -2581,6 +2582,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     /// O(1) chained hash index over `objects` keyed by `(client, handle)`.
     obj_index: HandleIndex<A>,
+    object_ids: ObjectIdentities<A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -2613,6 +2615,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    #[cfg(test)]
+    pub pin_export_calls: usize,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2666,6 +2670,7 @@ impl<A: RmAlloc> Table<A> {
         Self {
             objects: Slab::new(),
             obj_index: HandleIndex::new(),
+            object_ids: ObjectIdentities::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             mappings: Slab::new(),
@@ -2690,6 +2695,8 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            #[cfg(test)]
+            pin_export_calls: 0,
         }
     }
 
@@ -2837,6 +2844,10 @@ impl<A: RmAlloc> Table<A> {
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        #[cfg(test)]
+        {
+            self.pin_export_calls += 1;
+        }
         let Some(idx) = self.export_pins.alloc_slot() else {
             return false;
         };
@@ -3847,11 +3858,18 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
+    pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        self.obj_slot(client, handle)
+            .map(|slot| self.object_ids.get(slot))
+    }
+
     pub fn insert(&mut self, object: Object) -> Result<(), NvStatus> {
         let slot = self
             .objects
-            .insert(object)
+            .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.object_ids.assign(slot)?;
+        self.objects[slot] = Some(object);
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {
@@ -4379,6 +4397,20 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
 }
 
 /// Returns whether `kind` is a Turing+ compressible PTE kind (`0x08..=0x0e`).
+/// GB20x (Blackwell 2) PTE kind for a Turing-style `kind`. That MMU supports only PITCH,
+/// GENERIC_MEMORY and the compressible GENERIC_MEMORY kinds (`memmgrChooseKindZ_GB202`,
+/// `memmgrGetUncompressedKind_GB202`, `memmgrGetCompressedKind_GB202`); a Z/S kind in a PTE faults
+/// with `NV_PFAULT_FAULT_TYPE_UNSUPPORTED_KIND`. Uncompressed Z/S kinds (1..=5) become
+/// GENERIC_MEMORY (6); the compressible Z/S kinds, all `_DISABLE_PLC` (0xa..=0xe), become
+/// GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC (9). PITCH, the GMK kinds and SMSKED_MESSAGE stay.
+pub const fn gmk_only_kind(kind: u8) -> u8 {
+    match kind {
+        0x01..=0x05 => 0x06,
+        0x0a..=0x0e => 0x09,
+        _ => kind,
+    }
+}
+
 pub const fn is_turing_compressible_kind(kind: u8) -> bool {
     matches!(kind, 0x08..=0x0e)
 }
@@ -4542,6 +4574,24 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn gb20x_maps_depth_stencil_kinds_to_generic_memory() {
+        // dev_mmu.h (gb202): Z16 1, S8 2, S8Z24 3, ZF32_X24S8 4, Z24S8 5 -> GENERIC_MEMORY 6
+        for k in 0x01..=0x05u8 {
+            assert_eq!(gmk_only_kind(k), 0x06, "kind {k:#x}");
+        }
+        // *_COMPRESSIBLE_DISABLE_PLC 0xa..=0xe -> GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC 9
+        for k in 0x0a..=0x0eu8 {
+            assert_eq!(gmk_only_kind(k), 0x09, "kind {k:#x}");
+        }
+        // PITCH, GMK, GMK_COMPRESSIBLE(_DISABLE_PLC), INVALID and SMSKED_MESSAGE stay
+        for k in [0x00u8, 0x06, 0x07, 0x08, 0x09, 0x0f] {
+            assert_eq!(gmk_only_kind(k), k, "kind {k:#x}");
+        }
+        // what resources_for_arch hands a Turing+ depth surface (S8Z24) must not reach a GB20x PTE
+        assert_eq!(gmk_only_kind(0x03), 0x06);
+    }
 
     fn none(_: usize) -> Option<Extent> {
         None
