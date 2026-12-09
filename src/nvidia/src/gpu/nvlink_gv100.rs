@@ -184,10 +184,12 @@ fn word_le(buf: &[u8], byte_off: usize) -> u32 {
     ])
 }
 
-/// Returns `true` if GV100 NVLink IOCTRL (`0x00a0_0000`) is present and out of reset.
+/// Returns `true` if GV100 NVLink IOCTRL (`0x00a0_0000`) is present and out of reset. A
+/// failed read, all ones or any PRI error word (`0xbad0_0000..=0xbadf_ffff`, not only the
+/// `0xbadf` prefix) is not an IOCTRL.
 pub fn has_nvlink_ioctrl<R: RegisterIo>(regs: &mut R) -> bool {
     let disc0 = rd(regs, IOCTRL_BASE);
-    disc0 != 0 && disc0 != 0xffff_ffff && (disc0 & 0xffff_0000) != 0xbadf_0000
+    disc0 != 0 && !is_pri_error(disc0)
 }
 
 /// Reads the current DLPL link state (`0=INIT, 1=HWCFG, 2=SWCFG/SAFE, 3=ACTIVE`).
@@ -1996,6 +1998,31 @@ mod tests {
         hw.fuse = 0x30;
         assert_eq!(prebond_gv100_ce_pce2lce(&mut hw), Ok(true));
         assert_eq!(hw.map, map_of(0));
+    }
+
+    /// A PRI error word read at `IOCTRL_BASE` is not an IOCTRL. `0xbad0_1000` does not have
+    /// the `0xbadf` prefix, and without a MINION boot it must not start the auto-config.
+    #[test]
+    fn a_pri_error_word_is_not_an_nvlink_ioctrl() {
+        for word in [0xbad0_1000, 0xbad0_0000, 0xbadf_1000, u32::MAX, 0] {
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.ioctrl = word;
+            assert!(!has_nvlink_ioctrl(&mut hw), "{word:#x}");
+            let out = gv100_ce_bringup(&mut hw, true, false, |_| {}).unwrap();
+            assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0), "{word:#x}");
+            hw.pmc = 0x4200_1120;
+            assert_eq!(prebond_gv100_ce_pce2lce(&mut hw), Ok(false), "{word:#x}");
+            assert_eq!(hw.n, 0, "{word:#x}");
+        }
+        // A MINION boot is enough on its own: the same read does not skip the step.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.ioctrl = 0xbad0_1000;
+        let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
+        assert!(matches!(out, Gv100CeBringup::AutoConfig { changed: true, .. }));
+        assert_eq!(hw.map, map_of(0));
+        // A real discovery word is still an IOCTRL.
+        let mut hw = CeHw::sxm2(map_of(13));
+        assert!(has_nvlink_ioctrl(&mut hw));
     }
 
     /// A fuse that cannot be read is not "every link fused off". Programming record 0
