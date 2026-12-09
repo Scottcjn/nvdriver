@@ -1867,16 +1867,12 @@ mod tests {
 
     #[test]
     fn bringup_without_nvlink_writes_nothing() {
-        // V100-PCIE: every link fused off, MINION not booted.
+        // Every link fused off, MINION not booted.
         let mut hw = CeHw::sxm2(map_of(0));
         hw.fuse = GV100_ALL_NVLINKS_MASK;
         let out = gv100_ce_bringup(&mut hw, true, false, |_| {}).unwrap();
         assert_eq!(out, Gv100CeBringup::Skipped);
         assert_eq!(hw.n, 0);
-        // Fused off but MINION reported booted: record 0 as before #500.
-        let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
-        assert_eq!(out, Gv100CeBringup::FusedOff { changed: false });
-        assert_eq!(hw.map, map_of(0));
         // SXM2 with the nvlink=0 module option.
         let mut hw = CeHw::sxm2([0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]);
         let out = gv100_ce_bringup(&mut hw, false, false, |_| {}).unwrap();
@@ -1889,6 +1885,16 @@ mod tests {
         hw.boot0 = 0x1360_00a1;
         let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
         assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0));
+    }
+
+    #[test]
+    fn bringup_with_every_link_fused_off_but_minion_booted_programs_record_0() {
+        // This path does write: the prod words for record 0, as before #500.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.fuse = GV100_ALL_NVLINKS_MASK;
+        let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
+        assert_eq!(out, Gv100CeBringup::FusedOff { changed: false });
+        assert_eq!(hw.map, map_of(0));
     }
 
     #[test]
