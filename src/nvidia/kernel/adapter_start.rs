@@ -1468,6 +1468,14 @@ impl<'a> StageOwner<'a> {
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(mut guard) => {
+                // A failed CE map bring-up leaves CE0..CE8 held on a map that may be a mix
+                // (#500). Do not release them here unless the map reads back as the default
+                // or a stock record; any other case writes `saved` as before.
+                let saved = if self.level >= 3 {
+                    nv_rs_core::gpu::nvlink_gv100::gv100_ce_teardown_pmc_enable(&mut guard, saved)
+                } else {
+                    saved
+                };
                 let pmc = guard.write(mc_load::PMC_ENABLE, saved);
                 unsafe { nv_rs_os_busy_us(2) };
                 let bus = if self.mc_reset_status.is_some() {

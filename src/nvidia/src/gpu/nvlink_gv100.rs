@@ -1395,7 +1395,8 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> Result<bool, nv_
 /// read fails, returns all ones or a PRI error word, or still shows a CE bit, the value read
 /// on entry is written back and the call fails without touching the map. The map must then
 /// read back as `record` (after one rewrite at most) before the CEs are released; if it does
-/// not, the value read on entry is written back and the call fails. A failed or invalid
+/// not, the call fails and the CEs stay held in reset (teardown releases them only through
+/// [`gv100_ce_teardown_pmc_enable`]). A failed or invalid
 /// read after the CEs are released, or one that still shows any CE bit clear, also fails the
 /// call. When the map already matches but `NV_PMC_ENABLE` shows a CE bit clear (an earlier
 /// attempt wrote the map and then failed this check), the CEs are held, released and verified
@@ -1430,10 +1431,10 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
             return Err(INVALID_STATE);
         }
         delay_us(20);
-        // The CEs come out of reset only onto the record, so the enables go back as they
-        // were when the map does not read back.
+        // The CEs come out of reset only onto the record. A map that does not read back may
+        // be a mix of the old map and the record, so they stay held: writing the entry
+        // enables back would start them on that mix.
         if !write_and_verify_gv100_ce_map(regs, record) {
-            let _ = regs.write32(PMC_ENABLE, pmc);
             return Err(INVALID_STATE);
         }
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
@@ -1555,6 +1556,56 @@ pub fn restore_gv100_ce_pce2lce_default<R: RegisterIo>(regs: &mut R) {
     wr(regs, CE_GRCE_CONFIG_1, 0);
     for pce in 0u32..9u32 {
         wr(regs, CE_PCE2LCE_CONFIG_BASE + pce * 4, pce);
+    }
+}
+
+/// Whether map words in [`read_gv100_ce_map`] order hold the 1:1 map
+/// [`restore_gv100_ce_pce2lce_default`] writes: PCE `i` on LCE `i`, no GRCE shared.
+fn is_gv100_ce_default_map(words: &[u32; GV100_CE_MAP_WORDS]) -> bool {
+    words[..9]
+        .iter()
+        .zip(0u32..)
+        .all(|(&word, pce)| word & 0xf == pce)
+        && words[9..]
+            .iter()
+            .all(|&word| word & CE_GRCE_COMPARE_MASK == 0)
+}
+
+/// The `NV_PMC_ENABLE` value teardown writes back, given the value `saved` when the start
+/// began. It is `saved`, except on a GV100 whose write would take a CE out of reset onto a
+/// map nobody verified: a failed [`reset_and_configure_gv100_ce_pce2lce`] leaves the CEs
+/// held on a map that may be a mix. Those CE bits stay clear unless the map reads back as
+/// the 1:1 default (teardown writes it after a MINION boot) or as one of the
+/// [`GV100_CE_AUTOCONFIG`] records. The next start then finds the CEs disabled, and prebond
+/// programs and verifies the map before they run.
+///
+/// CEs that already run are not affected, and neither is any other chip: an unreadable
+/// `NV_PMC_BOOT_0` or `NV_PMC_ENABLE` returns `saved` (nothing here can then tell that a CE
+/// is held, and the restore write is the only thing teardown can still try).
+pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> u32 {
+    if saved & PMC_ENABLE_ALL_CE == 0 {
+        return saved;
+    }
+    if !matches!(regs.read32(0), Ok(boot0) if is_gv100_boot0(boot0)) {
+        return saved;
+    }
+    let held = match regs.read32(PMC_ENABLE) {
+        Ok(now) if !is_pri_error(now) => saved & PMC_ENABLE_ALL_CE & !now,
+        _ => return saved,
+    };
+    if held == 0 {
+        return saved;
+    }
+    let verified = read_gv100_ce_map(regs).is_some_and(|words| {
+        is_gv100_ce_default_map(&words)
+            || GV100_CE_AUTOCONFIG
+                .iter()
+                .any(|record| record.is_programmed_in(&words))
+    });
+    if verified {
+        saved
+    } else {
+        saved & !held
     }
 }
 
@@ -1842,19 +1893,9 @@ mod tests {
             !record_0_or_13(&io.hw.map),
             "the mix stays visible to nobody"
         );
-        assert_eq!(io.hw.pmc, PMC_RUNNING, "CE enables as they were");
-        // Every map write ran with the CEs held, and none after the release.
-        let release = io
-            .hw
-            .writes()
-            .iter()
-            .rposition(|&(off, v, _)| off == PMC_ENABLE && v & PMC_ENABLE_ALL_CE != 0);
-        let last_map = io
-            .hw
-            .writes()
-            .iter()
-            .rposition(|&(off, _, _)| map_slot(off).is_some());
-        assert!(last_map < release);
+        assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0, "the CEs stay held");
+        // Every map write ran with the CEs held.
+        assert!(io.hw.map_writes().all(|(_, _, p)| p & PMC_ENABLE_ALL_CE == 0));
         // One failed write: the rewrite while still held lands, bring-up goes on.
         let mut io = faulty(map_of(13), Fault::FirstWriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
         let out = gv100_ce_bringup(&mut io, true, true, |_| {});
@@ -2336,6 +2377,137 @@ mod tests {
         let out = gv100_ce_bringup(&mut io, true, true, |_| {});
         assert!(out.is_err(), "{out:?}");
         assert!(!GV100_CE_AUTOCONFIG[0].is_programmed_in(&io.hw.map));
+    }
+
+    /// A map that did not verify is a mix no record describes. The CEs must stay in reset:
+    /// writing the entry `NV_PMC_ENABLE` back would start them on that mix.
+    #[test]
+    fn a_map_that_fails_verification_leaves_the_ce_held() {
+        // Record 13 -> 0 with every CE enabled on entry; the PCE 2 write fails both times.
+        let mut io = faulty(map_of(13), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        let out = gv100_ce_bringup(&mut io, true, true, |_| {});
+        assert_eq!(out, Err(NvStatus(0x40)));
+        assert!(!record_0_or_13(&io.hw.map), "the map is a mix");
+        assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0, "CEs released onto the mix");
+        // No write set a CE bit again once the first map word was written.
+        let first_map = io
+            .hw
+            .writes()
+            .iter()
+            .position(|&(off, _, _)| map_slot(off).is_some())
+            .unwrap();
+        assert!(io
+            .hw
+            .writes()
+            .iter()
+            .skip(first_map)
+            .all(|&(off, v, _)| off != PMC_ENABLE || v & PMC_ENABLE_ALL_CE == 0));
+        // A write that lands but reports an error is not trusted either.
+        let mut io = WriteLandsButErrs {
+            hw: CeHw::sxm2(map_of(13)),
+            offset: CE_PCE2LCE_CONFIG_BASE + 8,
+        };
+        assert!(gv100_ce_bringup(&mut io, true, true, |_| {}).is_err());
+        assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0);
+    }
+
+    /// Teardown writes the saved `NV_PMC_ENABLE` back. After a failed map write the CEs are
+    /// held on a mix; that write must not release them unless the map reads back as the
+    /// default or a stock record.
+    #[test]
+    fn teardown_releases_held_ce_only_onto_a_verified_map() {
+        const HELD: u32 = PMC_RUNNING & !PMC_ENABLE_ALL_CE;
+        // The mix a failed 13 -> 0 write leaves (PCE 2 kept record 13's LCE).
+        let mut mix = map_of(0);
+        mix[2] = map_of(13)[2];
+        assert!(!record_0_or_13(&mix));
+        let mut hw = CeHw::sxm2(mix);
+        hw.pmc = HELD;
+        assert_eq!(gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING), HELD);
+        assert_eq!(hw.n, 0, "the helper only reads");
+        // An unreadable map is not verified either.
+        struct MapUnreadable(CeHw);
+        impl RegisterIo for MapUnreadable {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if map_slot(offset).is_some() {
+                    return Ok(0xbadf_1100);
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
+            }
+        }
+        let mut io = MapUnreadable(CeHw::sxm2(map_of(0)));
+        io.0.pmc = HELD;
+        assert_eq!(gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING), HELD);
+        // Held on the 1:1 default or on any stock record: released as saved.
+        let mut default = [0u32; GV100_CE_MAP_WORDS];
+        for (word, pce) in default[..9].iter_mut().zip(0u32..) {
+            *word = pce;
+        }
+        for map in [default, map_of(0), map_of(13), map_of(19)] {
+            let mut hw = CeHw::sxm2(map);
+            hw.pmc = HELD;
+            assert_eq!(
+                gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
+                PMC_RUNNING
+            );
+        }
+        // Only the CE bits that are held are kept back; one that runs is left alone.
+        let mut hw = CeHw::sxm2(mix);
+        hw.pmc = HELD | (1 << 6);
+        assert_eq!(
+            gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
+            HELD | (1 << 6)
+        );
+        // CEs running on the mix (nothing to release), a saved value without CE bits, another
+        // chip, or registers that cannot be read: the saved value, unchanged.
+        let mut hw = CeHw::sxm2(mix);
+        assert_eq!(
+            gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
+            PMC_RUNNING
+        );
+        hw.pmc = HELD;
+        assert_eq!(gv100_ce_teardown_pmc_enable(&mut hw, HELD), HELD);
+        hw.boot0 = 0x1300_00a1;
+        assert_eq!(
+            gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
+            PMC_RUNNING
+        );
+        for (boot0, pmc) in [
+            (u32::MAX, HELD),
+            (PMC_BOOT_0_GV100, u32::MAX),
+            (PMC_BOOT_0_GV100, 0xbadf_1100),
+        ] {
+            let mut hw = CeHw::sxm2(mix);
+            hw.boot0 = boot0;
+            hw.pmc = pmc;
+            assert_eq!(
+                gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
+                PMC_RUNNING
+            );
+        }
+    }
+
+    /// The failed bring-up and the teardown that follows it, end to end.
+    #[test]
+    fn a_failed_bringup_is_not_released_by_teardown() {
+        let mut io = faulty(map_of(13), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+        assert!(gv100_ce_bringup(&mut io, true, true, |_| {}).is_err());
+        // MINION not booted: teardown does not write the default map. The mix stays, and so
+        // does the reset.
+        let pmc = gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING);
+        assert_eq!(pmc & PMC_ENABLE_ALL_CE, 0);
+        // MINION booted: teardown writes the default map first. With PCE 2 still refusing
+        // writes it does not read back, and the CEs stay held.
+        restore_gv100_ce_pce2lce_default(&mut io);
+        let pmc = gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING);
+        assert_eq!(pmc & PMC_ENABLE_ALL_CE, 0);
+        // Once the default map lands and reads back, the saved enables go back.
+        io.armed = false;
+        restore_gv100_ce_pce2lce_default(&mut io);
+        assert_eq!(gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING), PMC_RUNNING);
     }
 
     #[test]
