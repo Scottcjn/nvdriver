@@ -1485,6 +1485,9 @@ pub fn gv100_ce_bringup_choice() -> Gv100CeAutoConfigChoice {
 /// MINION booted or any link trained. A lone SXM2 module on a PCIe adapter (MINION boots, no
 /// link trains) therefore keeps record 0, the map stock leaves. The map is written with the
 /// CEs held in reset when it changes, which is safe because no channel exists yet.
+///
+/// `nvlink_ready` (MINION booted) is taken as evidence that the IOCTRL is present: the boot
+/// found it, so a later IOCTRL read that fails does not turn the auto-config into a skip.
 pub fn gv100_ce_bringup<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     nvlink_enabled: bool,
@@ -1495,7 +1498,7 @@ pub fn gv100_ce_bringup<R: RegisterIo, D: FnMut(u32)>(
         return Ok(Gv100CeBringup::Skipped);
     }
     // No auto-config and no fused-off record-0 path: nothing reads the fuse.
-    let autoconfig_possible = nvlink_enabled && has_nvlink_ioctrl(regs);
+    let autoconfig_possible = nvlink_enabled && (nvlink_ready || has_nvlink_ioctrl(regs));
     if !autoconfig_possible && !nvlink_ready {
         return Ok(Gv100CeBringup::Skipped);
     }
@@ -1802,6 +1805,25 @@ mod tests {
             [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf]
         );
         assert_eq!(choice.record().grce_words(), [0, 0]);
+    }
+
+    /// MINION booted, so the IOCTRL is there: an IOCTRL read that fails afterwards does not
+    /// make bring-up skip the map, which would leave the CEs on a map nothing checked.
+    #[test]
+    fn bringup_after_a_minion_boot_does_not_skip_on_a_failed_ioctrl_read() {
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.ioctrl = u32::MAX;
+        let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
+        assert!(
+            matches!(out, Gv100CeBringup::AutoConfig { changed: true, .. }),
+            "{out:?}"
+        );
+        assert_eq!(hw.map, map_of(0));
+        // Without a MINION boot a missing IOCTRL still means no NVLink: nothing is written.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.ioctrl = u32::MAX;
+        let out = gv100_ce_bringup(&mut hw, true, false, |_| {}).unwrap();
+        assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0));
     }
 
     #[test]
