@@ -298,6 +298,18 @@ impl CeMapping {
         mask
     }
 
+    /// Bit `i` set when the map assigns PCE `i` to LCE `lce`. A GRCE that only shares another
+    /// LCE has no PCE of its own and gives 0.
+    pub fn pce_mask(&self, lce: usize) -> u32 {
+        let mut mask = 0;
+        for (pce, word) in self.pce2lce.iter().enumerate() {
+            if (word & 0xf) as usize == lce {
+                mask |= 1 << pce;
+            }
+        }
+        mask
+    }
+
     /// Whether GRCE `lce` (`0` or `1`) has its `GRCE_SHARED` bit set.
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0

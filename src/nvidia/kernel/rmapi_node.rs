@@ -450,6 +450,33 @@ pub(crate) unsafe fn p2p_peer_ids(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> 
     None
 }
 
+/// The copy-engine facts the RM holds for GV100 `gpu_id`: its active NVLink mask and the
+/// PCE-LCE map read at attach, after bring-up. `None` for another chip or a GPU the RM has
+/// not read yet.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gv100_ce_facts(
+    gpu_id: u32,
+) -> Option<(u32, nv_rs_core::rmapi::gpu::CeState)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let facts = (&*ptr).gpus.facts(gpu_id)?;
+        if !facts.is_gv100() {
+            return None;
+        }
+        Some((facts.active_nvlink_mask, facts.ce))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn gv100_ce_facts(
+    _gpu_id: u32,
+) -> Option<(u32, nv_rs_core::rmapi::gpu::CeState)> {
+    None
+}
+
 /// Returns the number of ACTIVE NVLink 2.0 links from `gpu_a` to `gpu_b` (0 if PCIe-only).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn nvlink_link_count(gpu_a: u32, gpu_b: u32) -> u32 {
