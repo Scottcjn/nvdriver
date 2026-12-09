@@ -856,3 +856,38 @@ fn sequence_allocation_skips_a_cancelled_slot() {
     assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
     assert_eq!(model.element(1)[0xb], 2);
 }
+
+/// A reply byte of 64 or more is not a sequence id. It must be refused as an
+/// unknown sequence, not overflow the cancelled-mask shift (overflow checks are
+/// on in the kernel build).
+#[test]
+fn a_reply_with_an_out_of_range_sequence_is_refused_without_overflow() {
+    for sequence in [SEQUENCES, 0x7f, 0xff] {
+        let (mut model, mut transport, _) = timed_out_transport();
+        inject_reply(&mut model, sequence, 1);
+        let mut scratch = [0u8; 0x18];
+        assert_eq!(
+            transport.receive(&mut model, &mut scratch),
+            Err(NOT_SUPPORTED),
+            "sequence {sequence:#x}"
+        );
+        assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    }
+}
+
+/// More than eight outstanding timeouts: the ninth keeps its mask bit but no
+/// recorded offset. Its late reply is still a known cancelled sequence, so it
+/// is consumed (heap held until `shut_down`) instead of failing the receive.
+#[test]
+fn a_late_reply_for_an_unrecorded_cancellation_is_consumed() {
+    let (mut model, mut transport, _) = timed_out_transport();
+    let held = command_free(&transport);
+    transport.cancelled_mask |= 1 << 9;
+    inject_reply(&mut model, 9, 1);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(transport.cancelled_mask & (1 << 9), 0);
+    assert_eq!(command_free(&transport), held);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+}

@@ -428,8 +428,14 @@ impl Transport {
         self.last_execute_published
     }
 
+    /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
+    /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
-        (sequence < SEQUENCES).then_some(1u64 << sequence)
+        if sequence < SEQUENCES {
+            1u64.checked_shl(u32::from(sequence))
+        } else {
+            None
+        }
     }
 
     /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
@@ -589,7 +595,7 @@ impl Transport {
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
                     // copying into the caller's buffer.
                     if let Some(offset) = self.take_cancelled(sequence) {
-                        if let Some(memory) = self.memory.as_mut() {
+                        if let (Some(offset), Some(memory)) = (offset, self.memory.as_mut()) {
                             memory
                                 .release(u32::from(offset))
                                 .map_err(|_| INVALID_STATE)?;
@@ -784,28 +790,36 @@ impl Transport {
         None
     }
 
-    fn take_cancelled(&mut self, sequence: u8) -> Option<u16> {
+    /// `None`: the sequence was not cancelled. `Some(None)`: it was, but its
+    /// heap offset was not recorded (more than eight outstanding), so the reply
+    /// is consumed and the heap stays held until `shut_down`. `Some(Some(_))`:
+    /// cancelled with a recorded offset, which the caller releases.
+    fn take_cancelled(&mut self, sequence: u8) -> Option<Option<u16>> {
         let bit = Self::cancelled_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
         self.cancelled_mask &= !bit;
         let n = usize::from(self.cancelled_n).min(self.cancelled_seq.len());
-        let index = self
+        let Some(index) = self
             .cancelled_seq
-            .get(..n)?
-            .iter()
-            .position(|held| *held == sequence)?;
-        let offset = *self.cancelled_off.get(index)?;
-        let last = n.checked_sub(1)?;
-        let last_seq = *self.cancelled_seq.get(last)?;
-        let last_off = *self.cancelled_off.get(last)?;
-        if let (Some(seq_slot), Some(off_slot)) = (
-            self.cancelled_seq.get_mut(index),
-            self.cancelled_off.get_mut(index),
-        ) {
-            *seq_slot = last_seq;
-            *off_slot = last_off;
+            .get(..n)
+            .and_then(|held| held.iter().position(|held| *held == sequence))
+        else {
+            return Some(None);
+        };
+        let offset = self.cancelled_off.get(index).copied();
+        let last = n.saturating_sub(1); // index < n, so n >= 1
+        if let (Some(&last_seq), Some(&last_off)) =
+            (self.cancelled_seq.get(last), self.cancelled_off.get(last))
+        {
+            if let (Some(seq_slot), Some(off_slot)) = (
+                self.cancelled_seq.get_mut(index),
+                self.cancelled_off.get_mut(index),
+            ) {
+                *seq_slot = last_seq;
+                *off_slot = last_off;
+            }
         }
         self.cancelled_n = last as u8;
         Some(offset)
