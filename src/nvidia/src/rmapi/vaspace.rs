@@ -30,6 +30,7 @@
 //! the flags SHARED_MANAGEMENT (0x4, the limit is rounded to the root page size) or
 //! VA_INTERNAL_LIMIT (0x80, a limit below the internal range is refused); the default
 //! address space of a device made with VA flags or a VA size.
+use crate::gpu::chip_arch::MmuFormat;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -55,7 +56,7 @@ pub const FLAG_ALLOW_ZERO_ADDRESS: u32 = 0x100;
 pub const FLAG_NVLINK_ATS_TEST: u32 = 0x4000;
 
 /// Last address of the 49-bit space of the version 2 format.
-pub const VA_LIMIT_MAX: u64 = (1 << 49) - 1;
+pub const VA_LIMIT_MAX: u64 = va_limit_max(MmuFormat::Ver2);
 /// `gvaspaceGetReservedVaspaceBase`: where a space starts when the caller names no base.
 pub const VA_START_MIN: u64 = 0x10_0000;
 pub const SMALL_PAGE: u64 = 0x1000;
@@ -64,6 +65,21 @@ pub const BIG_PAGE_128K: u32 = 0x2_0000;
 /// Coverage of one big or small page table (a version 2 PDE0 entry).
 pub const PAGE_TABLE_COVERAGE: u32 = 0x20_0000;
 pub const COMPRESSION_PAGE: u32 = 0x1_0000;
+
+/// Bits of the address space of a chip's GMMU format: `virtAddrBitHi + 1` of the root
+/// level. It is the `vaBitCount` of 0x801806 (`_nv034588rm`) and the width the constructor
+/// (`_nv034563rm`) caps a limit to.
+pub const fn va_bits(format: MmuFormat) -> u32 {
+    match format {
+        MmuFormat::Ver1 | MmuFormat::Ver2 | MmuFormat::Ver3 => 49,
+    }
+}
+
+/// Last address a space of this format can have: the limit a request of 0 gets, and the
+/// one a larger request is refused against.
+pub const fn va_limit_max(format: MmuFormat) -> u64 {
+    (1 << va_bits(format)) - 1
+}
 
 /// `NV_DEVICE_ALLOCATION_VAMODE_*` of the device a space belongs to.
 pub const VAMODE_OPTIONAL: u32 = 0;
@@ -107,6 +123,13 @@ impl VaSpace {
         externally_owned: false,
         fault_capable: false,
     };
+    /// [`Self::DEVICE_DEFAULT`] on a chip of this format.
+    pub const fn device_default(format: MmuFormat) -> Self {
+        Self {
+            limit: va_limit_max(format),
+            ..Self::DEVICE_DEFAULT
+        }
+    }
     pub const fn size(&self) -> u64 {
         self.limit.saturating_sub(self.start).saturating_add(1)
     }
@@ -118,7 +141,7 @@ pub enum Constructed {
     /// A new space (index 0, `NV_VASPACE_ALLOCATION_INDEX_GPU_NEW`).
     New(VaSpace),
     /// A reference to the default space of the device (index 3).
-    DeviceDefault,
+    DeviceDefault(VaSpace),
 }
 
 /// `translateAllocFlagsToVASpaceFlags` for a caller without kernel privilege.
@@ -129,12 +152,14 @@ fn flags_refused(flags: u32) -> bool {
 }
 
 /// The VaSpaceApi constructor for a caller without kernel privilege. `device_mode` is the
-/// VA mode of the device above the object and `device_default` its default space. On
-/// success `vaBase` and `vaSize` of the block are rewritten; nothing else is.
+/// VA mode of the device above the object, `device_default` its default space and `format`
+/// the GMMU format of its chip. On success `vaBase` and `vaSize` of the block are rewritten;
+/// nothing else is.
 pub fn construct(
     params: &mut [u8],
     device_mode: u32,
     device_default: Option<&VaSpace>,
+    format: MmuFormat,
 ) -> Result<Constructed, NvStatus> {
     if params.len() < PARAMS_BYTES {
         return Err(status::INVALID_ARGUMENT);
@@ -172,9 +197,10 @@ pub fn construct(
                 return Err(status::ILLEGAL_ACTION);
             }
             // A limit of 0 asks for the whole space.
+            let limit_max = va_limit_max(format);
             if limit == 0 {
-                limit = VA_LIMIT_MAX;
-            } else if limit > VA_LIMIT_MAX {
+                limit = limit_max;
+            } else if limit > limit_max {
                 return Err(status::INVALID_ARGUMENT);
             }
             let start = if base == 0 && flags & FLAG_ALLOW_ZERO_ADDRESS == 0 {
@@ -196,7 +222,7 @@ pub fn construct(
         }
         // The device's own space; a device of VA mode 2 has none.
         3 => match device_default {
-            Some(space) => (*space, Constructed::DeviceDefault),
+            Some(space) => (*space, Constructed::DeviceDefault(*space)),
             None => return Err(status::INVALID_STATE),
         },
         // The FLA space: kbusGetFlaVaspace is not supported on this chip.
@@ -212,13 +238,14 @@ pub fn construct(
 /// 0x801806: capabilities of one address space. `space_id` is the index the space was
 /// allocated with (0 for every space this module makes). Bytes 44..164 (the fifteen
 /// unused small-page formats), the handle and four padding bytes are not written.
-pub fn va_caps(space: &VaSpace, params: &mut [u8]) -> NvStatus {
+/// `format` is the GMMU format of the chip the space is on.
+pub fn va_caps(space: &VaSpace, format: MmuFormat, params: &mut [u8]) -> NvStatus {
     if params.len() < VA_CAPS_BYTES {
         return status::INVALID_ARGUMENT;
     }
     let entry_bytes = 8;
     // vaBitCount, pdeCoverageBitCount, num4KPageTableFormats.
-    put(params, 0, 49);
+    put(params, 0, va_bits(format));
     put(params, 4, 21);
     put(params, 8, 1);
     put(params, 12, space.big_page);
@@ -384,17 +411,17 @@ mod tests {
     fn workload_address_spaces() {
         // The channel space: externally owned with page faulting, base 0x1000.
         let mut params = block(0, 0x48, 0, 0x1000);
-        let Ok(Constructed::New(space)) = construct(&mut params, 2, None) else {
+        let Ok(Constructed::New(space)) = construct(&mut params, 2, None, MmuFormat::Ver2) else {
             panic!("refused");
         };
         assert!(space.externally_owned && space.fault_capable);
         assert_eq!(quad(&params, 8), 0x1_ffff_ffff_f000);
         // The RM-managed space at 0x5000000.
         let mut params = block(0, 0, 0, 0x500_0000);
-        assert!(construct(&mut params, 2, None).is_ok());
+        assert!(construct(&mut params, 2, None, MmuFormat::Ver2).is_ok());
         assert_eq!(quad(&params, 8), 0x1_ffff_fb00_0000);
         let mut caps = [0xa5u8; VA_CAPS_BYTES];
-        assert_eq!(va_caps(&space, &mut caps), status::OK);
+        assert_eq!(va_caps(&space, MmuFormat::Ver2, &mut caps), status::OK);
         assert_eq!(
             (word(&caps, 0), word(&caps, 12), word(&caps, 28)),
             (49, 0x1_0000, 0x100)
