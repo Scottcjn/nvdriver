@@ -2168,7 +2168,13 @@ fn gv100_ce_all_caps_present_mask_follows_the_installed_map() {
         let mut params = [0xa5u8; 136];
         let mapping = gv100_ce_record_mapping(index);
         assert_eq!(
-            crate::rmapi::gpu::ce_all_caps_for_gpu(gv100, 0x1db5_10de, links, &mapping, &mut params),
+            crate::rmapi::gpu::ce_all_caps_for_gpu(
+                gv100,
+                0x1db5_10de,
+                links,
+                &mapping,
+                &mut params
+            ),
             status::OK
         );
         let caps: [u16; 8] =

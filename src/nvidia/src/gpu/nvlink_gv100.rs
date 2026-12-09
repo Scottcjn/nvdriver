@@ -1889,7 +1889,10 @@ mod tests {
         );
         assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0, "the CEs stay held");
         // Every map write ran with the CEs held.
-        assert!(io.hw.map_writes().all(|(_, _, p)| p & PMC_ENABLE_ALL_CE == 0));
+        assert!(io
+            .hw
+            .map_writes()
+            .all(|(_, _, p)| p & PMC_ENABLE_ALL_CE == 0));
         // One failed write: the rewrite while still held lands, bring-up goes on.
         let mut io = faulty(map_of(13), Fault::FirstWriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
         let out = gv100_ce_bringup(&mut io, true, true, |_| {});
@@ -2064,7 +2067,10 @@ mod tests {
         let mut hw = CeHw::sxm2(map_of(13));
         hw.ioctrl = 0xbad0_1000;
         let out = gv100_ce_bringup(&mut hw, true, true, |_| {}).unwrap();
-        assert!(matches!(out, Gv100CeBringup::AutoConfig { changed: true, .. }));
+        assert!(matches!(
+            out,
+            Gv100CeBringup::AutoConfig { changed: true, .. }
+        ));
         assert_eq!(hw.map, map_of(0));
         // A real discovery word is still an IOCTRL.
         let mut hw = CeHw::sxm2(map_of(13));
@@ -2382,7 +2388,11 @@ mod tests {
         let out = gv100_ce_bringup(&mut io, true, true, |_| {});
         assert_eq!(out, Err(NvStatus(0x40)));
         assert!(!record_0_or_13(&io.hw.map), "the map is a mix");
-        assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0, "CEs released onto the mix");
+        assert_eq!(
+            io.hw.pmc & PMC_ENABLE_ALL_CE,
+            0,
+            "CEs released onto the mix"
+        );
         // No write set a CE bit again once the first map word was written.
         let first_map = io
             .hw
@@ -2418,9 +2428,7 @@ mod tests {
 
     impl RegisterIo for AfterRelease {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            if self.unreadable
-                && map_slot(offset).is_some()
-                && self.hw.pmc & PMC_ENABLE_ALL_CE != 0
+            if self.unreadable && map_slot(offset).is_some() && self.hw.pmc & PMC_ENABLE_ALL_CE != 0
             {
                 return Ok(0xbadf_1100);
             }
@@ -2574,7 +2582,10 @@ mod tests {
         // Once the default map lands and reads back, the saved enables go back.
         io.armed = false;
         restore_gv100_ce_pce2lce_default(&mut io);
-        assert_eq!(gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING), PMC_RUNNING);
+        assert_eq!(
+            gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING),
+            PMC_RUNNING
+        );
     }
 
     /// [`CeHw`] whose writes of `offset` take effect but return an error.
