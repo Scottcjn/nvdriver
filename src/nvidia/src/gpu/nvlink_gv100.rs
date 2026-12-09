@@ -1452,8 +1452,9 @@ pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
 /// What bring-up (#500) did to the CE map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gv100CeBringup {
-    /// Not a GV100, or no NVLink: the `nvlink=0` module option, no IOCTRL, or every link
-    /// fused off with MINION not booted. Stock has no KernelNvlink then and writes nothing.
+    /// A valid ID of another chip, or no NVLink: the `nvlink=0` module option, no IOCTRL, or
+    /// every link fused off with MINION not booted. Stock has no KernelNvlink then and
+    /// writes nothing.
     Skipped,
     /// Every link fused off but MINION reported booted: record 0, as before #500.
     FusedOff { changed: bool },
@@ -1482,13 +1483,23 @@ pub fn gv100_ce_bringup_choice() -> Gv100CeAutoConfigChoice {
 ///
 /// `nvlink_ready` (MINION booted) is taken as evidence that the IOCTRL is present: the boot
 /// found it, so a later IOCTRL read that fails does not turn the auto-config into a skip.
+///
+/// A `NV_PMC_BOOT_0` that cannot be read (failed read, all ones, PRI error word) is not a
+/// valid ID of another chip. With NVLink enabled or MINION booted the step then fails, so
+/// the level does not go on with a map nobody checked. With `nvlink=0` and no MINION boot
+/// it still skips and writes nothing.
 pub fn gv100_ce_bringup<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     nvlink_enabled: bool,
     nvlink_ready: bool,
     delay_us: D,
 ) -> Result<Gv100CeBringup, nv_rs_abi::NvStatus> {
-    if !is_gv100_boot0(rd(regs, 0)) {
+    let boot0 = match regs.read32(0) {
+        Ok(boot0) if !is_pri_error(boot0) => boot0,
+        _ if nvlink_enabled || nvlink_ready => return Err(nv_rs_abi::NvStatus(0x40)),
+        _ => return Ok(Gv100CeBringup::Skipped),
+    };
+    if !is_gv100_boot0(boot0) {
         return Ok(Gv100CeBringup::Skipped);
     }
     // No auto-config and no fused-off record-0 path: nothing reads the fuse.
@@ -2023,6 +2034,53 @@ mod tests {
         // A real discovery word is still an IOCTRL.
         let mut hw = CeHw::sxm2(map_of(13));
         assert!(has_nvlink_ioctrl(&mut hw));
+    }
+
+    /// A BOOT0 that cannot be read is not "some other chip". With NVLink in play the CE
+    /// step fails; it does not skip and let the level go on with an unchecked map.
+    #[test]
+    fn bringup_fails_on_an_unreadable_boot0_when_nvlink_is_enabled() {
+        for boot0 in [u32::MAX, 0xbadf_1100, 0xbad0_0000] {
+            for ready in [true, false] {
+                let mut hw = CeHw::sxm2(map_of(13));
+                hw.boot0 = boot0;
+                let out = gv100_ce_bringup(&mut hw, true, ready, |_| {});
+                assert_eq!(out, Err(NvStatus(0x40)), "{boot0:#x} ready={ready}");
+                assert_eq!(hw.n, 0, "{boot0:#x} wrote something");
+            }
+            // A MINION boot with nvlink=0 cannot happen, but it is still NVLink evidence.
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.boot0 = boot0;
+            assert!(gv100_ce_bringup(&mut hw, false, true, |_| {}).is_err());
+            assert_eq!(hw.n, 0);
+            // nvlink=0: nothing is read into a decision and nothing is written.
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.boot0 = boot0;
+            let out = gv100_ce_bringup(&mut hw, false, false, |_| {});
+            assert_eq!((out, hw.n), (Ok(Gv100CeBringup::Skipped), 0), "{boot0:#x}");
+        }
+        struct Boot0Fails(CeHw);
+        impl RegisterIo for Boot0Fails {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == 0 {
+                    return Err(NvStatus(0x25));
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
+            }
+        }
+        let mut hw = Boot0Fails(CeHw::sxm2(map_of(13)));
+        assert!(gv100_ce_bringup(&mut hw, true, true, |_| {}).is_err());
+        assert_eq!(hw.0.n, 0);
+        // A valid ID of another chip (GP100) still skips, NVLink enabled or not.
+        for enabled in [true, false] {
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.boot0 = 0x1300_00a1;
+            let out = gv100_ce_bringup(&mut hw, enabled, false, |_| {});
+            assert_eq!((out, hw.n), (Ok(Gv100CeBringup::Skipped), 0));
+        }
     }
 
     /// A fuse that cannot be read is not "every link fused off". Programming record 0
