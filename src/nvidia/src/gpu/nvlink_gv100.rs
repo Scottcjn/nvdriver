@@ -949,19 +949,9 @@ pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5]
 pub const NV_FUSE_OPT_NVLINK_DISABLE: u32 = 0x0002_1400;
 pub const GV100_ALL_NVLINKS_MASK: u32 = 0x3f;
 
-/// Returns `true` when all 6 GV100 NVLink links are fused off (`NV_FUSE_OPT_NVLINK_DISABLE`),
-/// and also when that read fails or comes back as a PRI error word. Prebond and phase 2
-/// treat that as fused off and write nothing. Phase 1 ([`gv100_ce_bringup`]) reads the fuse
-/// once itself and fails the CE step instead of programming record 0.
-#[inline]
-pub fn nvlink_is_fused_off<R: RegisterIo>(regs: &mut R) -> bool {
-    let fuse = regs
-        .read32(NV_FUSE_OPT_NVLINK_DISABLE)
-        .unwrap_or(GV100_ALL_NVLINKS_MASK);
-    (fuse & GV100_ALL_NVLINKS_MASK) == GV100_ALL_NVLINKS_MASK
-}
-
-/// One read of `NV_FUSE_OPT_NVLINK_DISABLE` for the phase-1 decision.
+/// One read of `NV_FUSE_OPT_NVLINK_DISABLE`. Bring-up ([`gv100_ce_bringup`]) fails the CE
+/// step on `Unreadable`; prebond ([`prebond_gv100_ce_pce2lce`]) writes nothing unless the
+/// read is `Partial`.
 enum NvlinkFuse {
     /// Bits `[5:0]` are all set, and the word is not a PRI error.
     AllDisabled,
@@ -1374,7 +1364,9 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> Result<bool, nv_
     if pmc == u32::MAX || pmc & PMC_ENABLE_ALL_CE != 0 {
         return Ok(false);
     }
-    if !has_nvlink_ioctrl(regs) || nvlink_is_fused_off(regs) {
+    // Only a fuse word that was read and leaves a link enabled lets prebond write. A failed
+    // read or a PRI error word (`0xbadf_1100` has bits `[5:0]` clear) is not "links present".
+    if !has_nvlink_ioctrl(regs) || !matches!(read_nvlink_fuse(regs), NvlinkFuse::Partial) {
         return Ok(false);
     }
     let record = gv100_ce_bringup_choice().record();
@@ -1968,6 +1960,42 @@ mod tests {
         io.hw.pmc = 0x4200_1120;
         assert_eq!(prebond_gv100_ce_pce2lce(&mut io), Ok(true));
         assert_eq!(io.hw.map, map_of(0));
+    }
+
+    /// Prebond reads the fuse the way bring-up does. A PRI error word such as `0xbadf_1100`
+    /// has bits `[5:0]` clear, so a test of those bits alone takes it for "links present"
+    /// and writes the map.
+    #[test]
+    fn prebond_does_not_program_on_an_unreadable_fuse() {
+        for fuse in [0xbadf_1100, 0xbad0_0000, u32::MAX] {
+            let mut hw = CeHw::sxm2(map_of(13));
+            hw.pmc = 0x4200_1120;
+            hw.fuse = fuse;
+            assert_eq!(prebond_gv100_ce_pce2lce(&mut hw), Ok(false), "{fuse:#x}");
+            assert_eq!(hw.n, 0, "{fuse:#x} wrote something");
+        }
+        struct FuseFails(CeHw);
+        impl RegisterIo for FuseFails {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_FUSE_OPT_NVLINK_DISABLE {
+                    return Err(NvStatus(0x25));
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
+            }
+        }
+        let mut hw = FuseFails(CeHw::sxm2(map_of(13)));
+        hw.0.pmc = 0x4200_1120;
+        assert_eq!(prebond_gv100_ce_pce2lce(&mut hw), Ok(false));
+        assert_eq!(hw.0.n, 0);
+        // A valid partial mask still programs the bring-up record.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.pmc = 0x4200_1120;
+        hw.fuse = 0x30;
+        assert_eq!(prebond_gv100_ce_pce2lce(&mut hw), Ok(true));
+        assert_eq!(hw.map, map_of(0));
     }
 
     /// A fuse that cannot be read is not "every link fused off". Programming record 0
