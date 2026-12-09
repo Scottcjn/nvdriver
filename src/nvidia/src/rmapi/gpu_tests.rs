@@ -2153,6 +2153,58 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
 }
 
+/// GV100 `CeMapping` holding auto-config record `index`, as the attach read stores it.
+fn gv100_ce_record_mapping(index: usize) -> CeMapping {
+    let record = &crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG[index];
+    CeMapping::from_registers(&record.map_words()).unwrap()
+}
+
+/// The reply follows the map the GPU holds. After NVLink trains the map stays record 0
+/// (#500 phase 1), which backs LCE 0..3 only: the link mask must not add LCE 4..7.
+#[test]
+fn gv100_ce_all_caps_present_mask_follows_the_installed_map() {
+    let gv100 = [0x140, 0, 0xa1];
+    let reply = |index: usize, links: u32| {
+        let mut params = [0xa5u8; 136];
+        let mapping = gv100_ce_record_mapping(index);
+        assert_eq!(
+            crate::rmapi::gpu::ce_all_caps_for_gpu(gv100, 0x1db5_10de, links, &mapping, &mut params),
+            status::OK
+        );
+        let caps: [u16; 8] =
+            core::array::from_fn(|i| u16::from_le_bytes([params[2 * i], params[2 * i + 1]]));
+        let present = u64::from_le_bytes(params[0x80..0x88].try_into().unwrap());
+        assert!(params[16..0x80].iter().all(|&b| b == 0));
+        (present, caps)
+    };
+    // Record 0 with trained links: four engines, and no entry for the ones it does not back.
+    let (present, caps) = reply(0, 0x3f);
+    assert_eq!(present, 0x0f);
+    assert_eq!(caps, [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0, 0, 0, 0]);
+    // The same reply as with no link at all.
+    assert_eq!(reply(0, 0), (present, caps));
+    // A map that backs LCE 4..7 with trained links (record 13): the mesh reply, as before.
+    let (present, caps) = reply(13, 0x3f);
+    assert_eq!(present, 0xff);
+    assert_eq!(
+        caps,
+        [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0]
+    );
+    // That map with no trained link keeps the four engines the reply always had.
+    assert_eq!(reply(13, 0).0, 0x0f);
+    // Record 5 (two GPUs, two links) backs LCE 0..4.
+    assert_eq!(reply(5, 0x03).0, 0x1f);
+    // An engine among the first four that the map does not back is not listed either.
+    let mut mapping = gv100_ce_record_mapping(0);
+    mapping.pce2lce[2] = 0xf;
+    let mut params = [0u8; 136];
+    assert_eq!(
+        crate::rmapi::gpu::ce_all_caps_for_gpu(gv100, 0x1db5_10de, 0x3f, &mapping, &mut params),
+        status::OK
+    );
+    assert_eq!((params[0x80], &params[6..8]), (0x07, &[0u8, 0][..]));
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];
