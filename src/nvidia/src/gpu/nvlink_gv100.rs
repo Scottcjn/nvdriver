@@ -1573,19 +1573,22 @@ fn is_gv100_ce_default_map(words: &[u32; GV100_CE_MAP_WORDS]) -> bool {
 /// [`GV100_CE_AUTOCONFIG`] records. The next start then finds the CEs disabled, and prebond
 /// programs and verifies the map before they run.
 ///
-/// CEs that already run are not affected, and neither is any other chip: an unreadable
-/// `NV_PMC_BOOT_0` or `NV_PMC_ENABLE` returns `saved` (nothing here can then tell that a CE
-/// is held, and the restore write is the only thing teardown can still try).
+/// CEs that already run are not affected, and neither is a chip whose `NV_PMC_BOOT_0`
+/// reads as a valid ID of another chip. A read that fails here does not prove the opposite:
+/// an unreadable `NV_PMC_BOOT_0` (failed read, all ones, PRI error word) is not another
+/// chip, and an unreadable `NV_PMC_ENABLE` does not show that no CE is held, so every CE
+/// bit of `saved` is then taken as held. The write of `NV_PMC_ENABLE` may still land when
+/// the read did not, and it must not release a CE onto the mix.
 pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> u32 {
     if saved & PMC_ENABLE_ALL_CE == 0 {
         return saved;
     }
-    if !matches!(regs.read32(0), Ok(boot0) if is_gv100_boot0(boot0)) {
+    if matches!(regs.read32(0), Ok(boot0) if !is_pri_error(boot0) && !is_gv100_boot0(boot0)) {
         return saved;
     }
     let held = match regs.read32(PMC_ENABLE) {
         Ok(now) if !is_pri_error(now) => saved & PMC_ENABLE_ALL_CE & !now,
-        _ => return saved,
+        _ => saved & PMC_ENABLE_ALL_CE,
     };
     if held == 0 {
         return saved;
@@ -2536,8 +2539,8 @@ mod tests {
             gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
             HELD | (1 << 6)
         );
-        // CEs running on the mix (nothing to release), a saved value without CE bits, another
-        // chip, or registers that cannot be read: the saved value, unchanged.
+        // CEs running on the mix (nothing to release), a saved value without CE bits, or a
+        // valid ID of another chip: the saved value, unchanged.
         let mut hw = CeHw::sxm2(mix);
         assert_eq!(
             gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
@@ -2550,12 +2553,19 @@ mod tests {
             gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING),
             PMC_RUNNING
         );
+        // An ID or an enable word that cannot be read proves neither: the mix keeps the CE
+        // bits back, a verified map does not.
         for (boot0, pmc) in [
             (u32::MAX, HELD),
+            (0xbadf_1100, HELD),
             (PMC_BOOT_0_GV100, u32::MAX),
             (PMC_BOOT_0_GV100, 0xbadf_1100),
         ] {
             let mut hw = CeHw::sxm2(mix);
+            hw.boot0 = boot0;
+            hw.pmc = pmc;
+            assert_eq!(gv100_ce_teardown_pmc_enable(&mut hw, PMC_RUNNING), HELD);
+            let mut hw = CeHw::sxm2(map_of(0));
             hw.boot0 = boot0;
             hw.pmc = pmc;
             assert_eq!(
@@ -2586,6 +2596,53 @@ mod tests {
             gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING),
             PMC_RUNNING
         );
+    }
+
+    /// A failed bring-up followed by a teardown that cannot read `NV_PMC_BOOT_0` or
+    /// `NV_PMC_ENABLE` while its write of `NV_PMC_ENABLE` still lands: the CEs are not
+    /// released onto the mix.
+    #[test]
+    fn teardown_that_cannot_read_boot0_or_pmc_enable_keeps_the_ce_held() {
+        for (offset, word) in [
+            (0, Err(NvStatus(0x40))),
+            (0, Ok(u32::MAX)),
+            (0, Ok(0xbadf_1100)),
+            (PMC_ENABLE, Err(NvStatus(0x40))),
+            (PMC_ENABLE, Ok(u32::MAX)),
+            (PMC_ENABLE, Ok(0xbadf_1100)),
+        ] {
+            let mut io = faulty(map_of(13), Fault::WriteErr(CE_PCE2LCE_CONFIG_BASE + 8));
+            assert!(gv100_ce_bringup(&mut io, true, true, |_| {}).is_err());
+            assert_eq!(io.hw.pmc & PMC_ENABLE_ALL_CE, 0);
+            let mut io = ReadFails {
+                hw: io.hw,
+                offset,
+                word,
+            };
+            let pmc = gv100_ce_teardown_pmc_enable(&mut io, PMC_RUNNING);
+            assert_eq!(pmc & PMC_ENABLE_ALL_CE, 0, "{offset:#x} {word:?}");
+            // Nothing but the CE bits is kept back.
+            assert_eq!(pmc, PMC_RUNNING & !PMC_ENABLE_ALL_CE);
+        }
+    }
+
+    /// [`CeHw`] whose reads of `offset` return `word`.
+    struct ReadFails {
+        hw: CeHw,
+        offset: u32,
+        word: Result<u32, NvStatus>,
+    }
+
+    impl RegisterIo for ReadFails {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == self.offset {
+                return self.word;
+            }
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.hw.write32(offset, value)
+        }
     }
 
     /// [`CeHw`] whose writes of `offset` take effect but return an error.

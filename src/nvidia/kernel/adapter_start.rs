@@ -1470,7 +1470,8 @@ impl<'a> StageOwner<'a> {
             Ok(mut guard) => {
                 // A failed CE map bring-up leaves CE0..CE8 held on a map that may be a mix
                 // (#500). Do not release them here unless the map reads back as the default
-                // or a stock record; any other case writes `saved` as before.
+                // or a stock record. Another chip, and a GV100 with no CE held, write
+                // `saved` as before.
                 let saved = if self.level >= 3 {
                     nv_rs_core::gpu::nvlink_gv100::gv100_ce_teardown_pmc_enable(&mut guard, saved)
                 } else {
