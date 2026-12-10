@@ -2303,6 +2303,27 @@ fn gv100_ce_pce_mask_follows_the_installed_map() {
     assert_eq!(reply[9].0, NOT_SUPPORTED);
 }
 
+/// The UVM copy-engine caps query reads the GV100 CE facts holding `nv_rs_rm_api_lock`. The
+/// first open of a device node writes them holding only the node mutex
+/// (`nv_rs_rmapi_gpu_open_index`), so the read takes the node mutex too. The kernel glue is
+/// not run by these tests: this reads its source.
+#[test]
+fn gv100_ce_facts_are_read_under_the_node_mutex() {
+    let glue = include_str!("../../kernel/rmapi_node.rs");
+    let start = glue
+        .find("pub(crate) unsafe fn gv100_ce_facts(")
+        .expect("the kernel reader of the CE facts");
+    let body = &glue[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    // A named guard: `let _ = ...` would drop it before the read.
+    let lock = body
+        .find("let _node_lock = NodeLock::acquire();")
+        .expect("the reader takes the node mutex");
+    let node = body.find("RMAPI_NODE_PTR").unwrap();
+    let read = body.find(".gpus.facts(gpu_id)").unwrap();
+    assert!(lock < node && node < read);
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];
