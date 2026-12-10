@@ -880,21 +880,90 @@ fn a_reply_with_an_out_of_range_sequence_is_refused_without_overflow() {
     }
 }
 
-/// More than eight outstanding timeouts: the ninth keeps its mask bit but no
-/// recorded offset. Its late reply is still a known cancelled sequence, so it
-/// is consumed (heap held until `shut_down`) instead of failing the receive.
+/// Stock keeps one slot per sequence id, so every cancelled request's command
+/// memory comes back with its late reply however many are outstanding. Nine
+/// two-block requests fill a 0x240-byte region; after all nine time out and
+/// are answered late the whole region is free again and a request that needs
+/// nearly all of it is published.
 #[test]
-fn a_late_reply_for_an_unrecorded_cancellation_is_consumed() {
-    let (mut model, mut transport, _) = timed_out_transport();
-    let held = command_free(&transport);
-    transport.cancelled_mask |= 1 << 9;
-    inject_reply(&mut model, 9, 1);
-    let mut scratch = [0xaau8; 0x18];
-    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
-    assert!(scratch.iter().all(|byte| *byte == 0xaa));
-    assert_eq!(transport.cancelled_mask & (1 << 9), 0);
-    assert_eq!(command_free(&transport), held);
-    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+fn every_outstanding_cancellation_releases_its_command_memory() {
+    let mut model = Model::new(0);
+    let mut transport = Transport::default();
+    let fields = BTreeMap::from([("size".to_string(), 0x240)]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    let before = command_free(&transport);
+    assert_eq!(before, 0x240);
+
+    for _ in 1..=9u8 {
+        model.checks = vec![0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    }
+    assert_eq!(command_free(&transport), 0);
+    assert_eq!(transport.cancelled_mask, 0x3fe);
+
+    for sequence in 1..=9u8 {
+        inject_reply(&mut model, sequence, u16::from(sequence));
+        let mut scratch = [0xaau8; 0x18];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    }
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    model.passes = 0;
+    model.replies = vec![(1, 10, 10, 0, 0, 0, 4)];
+    let mut large = [0u8; 0x200];
+    large[1] = UNIT_INIT;
+    large[2] = 0x09;
+    assert_eq!(transport.execute(&mut model, &mut large), Ok(NvStatus::OK));
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The bound is the 64 sequence ids, not a table size: with every id cancelled
+/// each one still has its offset, the next request is refused before the
+/// doorbell for want of a sequence, and the late replies free the whole heap.
+#[test]
+fn all_sixty_four_sequences_can_be_cancelled_and_released() {
+    let mut model = Model::new(0);
+    let mut transport = Transport::default();
+    let fields = BTreeMap::from([("size".to_string(), 0x1000)]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    let before = command_free(&transport);
+    assert_eq!(before, 0x1000);
+
+    // `_nv028648rm` hands out 1..=63 and then 0.
+    let order = || (1..SEQUENCES).chain([0]);
+    for (nth, sequence) in order().enumerate() {
+        model.checks = vec![0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+        assert_eq!(
+            transport.cancelled_offset(sequence),
+            Some(0x100 + 0x40 * nth as u16),
+            "sequence {sequence}"
+        );
+    }
+    assert_eq!(transport.cancelled_mask, u64::MAX);
+    assert_eq!(command_free(&transport), 0);
+
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_MEMORY));
+    assert!(!transport.last_execute_published());
+
+    for (nth, sequence) in order().enumerate() {
+        inject_reply(&mut model, sequence, nth as u16 + 1);
+        let mut scratch = [0xaau8; 0x18];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    }
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
 }
 
 /// A provider failure inside the wait is an `Err` exit after the doorbell: the

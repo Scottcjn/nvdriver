@@ -351,13 +351,11 @@ pub struct Transport {
     /// Firmware still owns that reservation until a late reply runs
     /// `_nv028653rm` / `_nv028656rm`.
     cancelled_mask: u64,
-    /// Heap offsets for cancelled sequences, packed as (sequence, offset).
-    /// Stock has 64 slots; eight outstanding timed-out requests is enough
-    /// for the shared transport (a ninth still sets the mask so the id is
-    /// not reused, and its heap is held until `shut_down`).
-    cancelled_seq: [u8; 8],
-    cancelled_off: [u16; 8],
-    cancelled_n: u8,
+    /// Command-heap offset of each cancelled sequence, indexed by sequence
+    /// id like stock's 64 slots: every id that can be cancelled has a place
+    /// for its offset, so a late reply always returns the memory. An entry
+    /// means something only while its bit in `cancelled_mask` is set.
+    cancelled_off: [u16; SEQUENCES as usize],
     /// The region command was accepted (OBJACR+37d).
     region_sent: bool,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
@@ -390,9 +388,10 @@ impl Default for Transport {
             irregular_messages: 0,
             pending: None,
             cancelled_mask: 0,
-            cancelled_seq: [0; 8],
-            cancelled_off: [0; 8],
-            cancelled_n: 0,
+            // An opaque zero: a constant fill this long sits next to the
+            // other zeroed fields and the in-place initialiser would become
+            // a memset call, which check_kernel_module.py refuses.
+            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
@@ -445,12 +444,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        let n = usize::from(self.cancelled_n).min(self.cancelled_seq.len());
-        self.cancelled_seq
-            .get(..n)?
-            .iter()
-            .position(|held| *held == sequence)
-            .and_then(|index| self.cancelled_off.get(index).copied())
+        self.cancelled_off.get(usize::from(sequence)).copied()
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -459,7 +453,6 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
-        self.cancelled_n = 0;
         self.memory = None;
     }
 
@@ -595,7 +588,7 @@ impl Transport {
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
                     // copying into the caller's buffer.
                     if let Some(offset) = self.take_cancelled(sequence) {
-                        if let (Some(offset), Some(memory)) = (offset, self.memory.as_mut()) {
+                        if let Some(memory) = self.memory.as_mut() {
                             memory
                                 .release(u32::from(offset))
                                 .map_err(|_| INVALID_STATE)?;
@@ -792,54 +785,30 @@ impl Transport {
         None
     }
 
-    /// `None`: the sequence was not cancelled. `Some(None)`: it was, but its
-    /// heap offset was not recorded (more than eight outstanding), so the reply
-    /// is consumed and the heap stays held until `shut_down`. `Some(Some(_))`:
-    /// cancelled with a recorded offset, which the caller releases.
-    fn take_cancelled(&mut self, sequence: u8) -> Option<Option<u16>> {
+    /// The command-heap offset of a cancelled sequence, which the caller
+    /// releases; `None` when the sequence was not cancelled. The slot is free
+    /// for the id's next use afterwards.
+    fn take_cancelled(&mut self, sequence: u8) -> Option<u16> {
         let bit = Self::cancelled_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
+        let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
-        let n = usize::from(self.cancelled_n).min(self.cancelled_seq.len());
-        let Some(index) = self
-            .cancelled_seq
-            .get(..n)
-            .and_then(|held| held.iter().position(|held| *held == sequence))
-        else {
-            return Some(None);
-        };
-        let offset = self.cancelled_off.get(index).copied();
-        let last = n.saturating_sub(1); // index < n, so n >= 1
-        if let (Some(&last_seq), Some(&last_off)) =
-            (self.cancelled_seq.get(last), self.cancelled_off.get(last))
-        {
-            if let (Some(seq_slot), Some(off_slot)) = (
-                self.cancelled_seq.get_mut(index),
-                self.cancelled_off.get_mut(index),
-            ) {
-                *seq_slot = last_seq;
-                *off_slot = last_off;
-            }
-        }
-        self.cancelled_n = last as u8;
         Some(offset)
     }
 
+    /// `_nv028625rm`: the sequence stays reserved and keeps its command
+    /// memory. The mask bit and the offset are stored together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
-        let Some(bit) = Self::cancelled_bit(pending.sequence) else {
+        let (Some(bit), Some(slot)) = (
+            Self::cancelled_bit(pending.sequence),
+            self.cancelled_off.get_mut(usize::from(pending.sequence)),
+        ) else {
             return;
         };
+        *slot = pending.heap_offset;
         self.cancelled_mask |= bit;
-        let n = usize::from(self.cancelled_n);
-        if let (Some(seq_slot), Some(off_slot)) =
-            (self.cancelled_seq.get_mut(n), self.cancelled_off.get_mut(n))
-        {
-            *seq_slot = pending.sequence;
-            *off_slot = pending.heap_offset;
-            self.cancelled_n = self.cancelled_n.saturating_add(1);
-        }
     }
 
     /// The wait of `execute_on` for the reply of the pending request.
