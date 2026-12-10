@@ -755,14 +755,16 @@ impl Transport {
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
-        let pending = self.pending.take();
+        // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
+        // (0xa07258) returns 0x65 without a transport-wide failed flag.
+        // An `Err` exit with the reply still outstanding is cancelled the
+        // same way: the PMU may still own the command, so its sequence and
+        // memory stay reserved until the late reply retires them.
+        if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
+            self.cancel_published(pending);
+        }
         let status = waited?;
         if status != NvStatus::OK {
-            // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
-            // (0xa07258) returns 0x65 without a transport-wide failed flag.
-            if let Some(pending) = pending {
-                self.cancel_published(pending);
-            }
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {

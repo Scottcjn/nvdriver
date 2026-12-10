@@ -20,6 +20,9 @@ struct Model {
     /// When set, the next injected reply uses this sequence instead of the
     /// last posted command's (a late reply for a cancelled request).
     reply_sequence: Option<u8>,
+    /// Unread elements an injected reply leaves behind it in the message
+    /// queue (zeroed, so unit 0).
+    trailing: u32,
 }
 
 impl Model {
@@ -32,6 +35,7 @@ impl Model {
             replies: Vec::new(),
             passes: 0,
             reply_sequence: None,
+            trailing: 0,
         }
     }
 
@@ -160,7 +164,8 @@ impl Io for Model {
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
         self.surface[message..message + MESSAGE_ELEMENT as usize]
             .copy_from_slice(&reply_message(sequence, reply));
-        self.registers.insert(MSGQ_HEAD, (reply.1 + 1) % ELEMENTS);
+        self.registers
+            .insert(MSGQ_HEAD, (reply.1 + 1 + self.trailing) % ELEMENTS);
         Ok(true)
     }
 
@@ -890,4 +895,79 @@ fn a_late_reply_for_an_unrecorded_cancellation_is_consumed() {
     assert_eq!(transport.cancelled_mask & (1 << 9), 0);
     assert_eq!(command_free(&transport), held);
     assert_eq!(transport.cancelled_offset(1), Some(0x100));
+}
+
+/// A provider failure inside the wait is an `Err` exit after the doorbell: the
+/// PMU may still own the command, so the sequence is cancelled like a 0x65
+/// wait (id reserved, command memory kept) and its late reply retires it.
+#[test]
+fn a_failed_wait_cancels_the_published_sequence() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut broken = Broken(model);
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.pending, None);
+    assert!(!transport.has_failed());
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    assert!(command_free(&transport) < before);
+
+    let mut model = broken.0;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// A message refusal inside the wait (here a reply for an unknown sequence)
+/// is the same exit. The refused request stays cancelled, so its late reply
+/// during the next RPC is retired instead of failing that RPC too.
+#[test]
+fn a_refused_message_during_the_wait_cancels_the_published_sequence() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.reply_sequence = Some(5);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 2, 2, 0, 0, 0, 4), (2, 3, 3, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    rpc[4] = 0xaa;
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.element(1)[0xb], 2);
+    assert_ne!(rpc[4], 0xaa);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The request's own reply was taken (memory released, slot retired) and a
+/// later message of the same pass was refused: nothing is left to cancel.
+#[test]
+fn a_refusal_after_the_reply_cancels_nothing() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.trailing = 1;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
 }
