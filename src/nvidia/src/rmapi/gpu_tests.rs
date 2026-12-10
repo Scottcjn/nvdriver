@@ -2329,6 +2329,120 @@ fn gv100_ce_facts_are_read_under_the_node_mutex() {
     assert!(lock < node && node < read);
 }
 
+/// The attach registers are read once, after the first runtime start. A later start runs
+/// the CE bring-up again and may leave another map (a step that skipped the first time
+/// programs record 0 now). The CE facts follow the map read after that start, so
+/// `0x20802a02` does not keep answering from the map of the first one.
+#[test]
+fn gv100_ce_facts_follow_the_map_of_a_later_start() {
+    let record0 = crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG[0].map_words();
+    // The 1:1 map of a card whose first bring-up skipped the CE step: PCE i on LCE i.
+    let mut one_to_one = [0u32; kernel_ce::REGISTERS.len()];
+    for (word, pce) in one_to_one[..9].iter_mut().zip(0u32..) {
+        *word = pce;
+    }
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    // Before the attach read there is nothing to refresh: that read stores the map.
+    assert!(!node.gpu_ce_registers_after_start(0xb300, Some(&record0)));
+    assert_eq!(node.gpus.facts(0xb300).unwrap().ce, CeState::Unknown);
+    let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+    values[0] = 0xa;
+    values[1] = 1;
+    values[2..2 + one_to_one.len()].copy_from_slice(&one_to_one);
+    node.gpu_attach_registers(0, &values).unwrap();
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    // NV2080_ENGINE_TYPE_COPY2 is 11.
+    let copy2_mask = |node: &mut Node| {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&0x2080_2a02u32.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&8u32.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0u8; 8];
+        params[..4].copy_from_slice(&11u32.to_le_bytes());
+        let (rc, reply) = escape_call(node, &call, &request, &mut params);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), word(&params, 4))
+    };
+    assert_eq!(copy2_mask(&mut node), (0, 1 << 2));
+    // The same map read again leaves the same facts.
+    assert!(node.gpu_ce_registers_after_start(0xb300, Some(&one_to_one)));
+    assert_eq!(copy2_mask(&mut node), (0, 1 << 2));
+    // The next start installed record 0: LCE 2 is PCE 1.
+    assert!(node.gpu_ce_registers_after_start(0xb300, Some(&record0)));
+    assert_eq!(
+        node.gpus.facts(0xb300).unwrap().ce,
+        CeState::Loaded(gv100_ce_record_mapping(0))
+    );
+    assert_eq!(copy2_mask(&mut node), (0, 1 << 1));
+    // A map that cannot be read is unknown, not the one of the start before: a failed
+    // read, a PRI error word, a bus that answers all ones.
+    let mut pri = record0;
+    pri[3] = 0xbadf_1100;
+    let mut ones = record0;
+    ones[10] = u32::MAX;
+    for words in [None, Some(&pri), Some(&ones)] {
+        node.gpu_ce_registers_after_start(0xb300, Some(&record0));
+        assert_ne!(node.gpus.facts(0xb300).unwrap().ce, CeState::Unknown);
+        assert!(node.gpu_ce_registers_after_start(0xb300, words));
+        assert_eq!(node.gpus.facts(0xb300).unwrap().ce, CeState::Unknown);
+    }
+    // Another chip keeps what its attach read stored.
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, &values).unwrap();
+    let before = node.gpus.facts(0xb300).unwrap().ce;
+    assert!(!node.gpu_ce_registers_after_start(0xb300, Some(&record0)));
+    assert_eq!(node.gpus.facts(0xb300).unwrap().ce, before);
+}
+
+/// The kernel side of [`gv100_ce_facts_follow_the_map_of_a_later_start`]: `activate_runtime`
+/// reads the eleven CE map registers and hands them to the node under the node mutex (the
+/// control paths read the facts holding only that mutex). The kernel glue is not run by
+/// these tests: this reads its source.
+#[test]
+fn gv100_ce_facts_are_refreshed_after_each_runtime_start() {
+    let glue = include_str!("../../kernel/rmapi_node.rs");
+    let start = glue
+        .find("pub(crate) unsafe fn activate_runtime(")
+        .expect("the runtime activation");
+    let body = &glue[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let registers = body
+        .find("kernel_ce::REGISTERS")
+        .expect("the CE map registers are read again");
+    let lock = body[registers..]
+        .find("let _node_lock = NodeLock::acquire();")
+        .expect("the facts are stored under the node mutex");
+    let store = body[registers..]
+        .find("node.gpu_ce_registers_after_start(gpu_id,")
+        .expect("the words reach the node");
+    // Replies cached from the old map go after the store.
+    let flush = body[registers..]
+        .find("node.cache.flush(")
+        .expect("the control cache is flushed");
+    assert!(lock < store && store < flush);
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];

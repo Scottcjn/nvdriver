@@ -6452,6 +6452,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
+    /// The PCE-LCE words of GV100 `gpu_id` ([`kernel_ce::REGISTERS`] order) as the adapter
+    /// read them after a runtime start (#500), `None` when a register did not answer.
+    ///
+    /// The attach registers are read once, at the first open, after the first start. A
+    /// later start (a resume, or an open after the runtime stopped) runs the CE bring-up
+    /// again and can leave another map: a step that skipped the first time may program
+    /// record 0 now, or the reverse. The CE controls and the UVM caps answer from
+    /// `facts.ce`, so it follows the registers here. A map that cannot be read becomes
+    /// `Unknown` instead of staying the old one.
+    ///
+    /// Nothing changes before the attach read, which stores the map of the first start, or
+    /// on another chip. Returns whether the map was stored. The caller flushes the control
+    /// cache of the GPU (`activate_runtime` does after every start).
+    pub fn gpu_ce_registers_after_start(
+        &mut self,
+        gpu_id: u32,
+        words: Option<&[u32; kernel_ce::REGISTERS.len()]>,
+    ) -> bool {
+        let Some(facts) = self.gpus.facts_mut(gpu_id) else {
+            return false;
+        };
+        if !facts.is_gv100() || facts.display_fuse.is_none() {
+            return false;
+        }
+        let mapping = words
+            .filter(|words| !words.iter().copied().any(kernel_ce::register_unreadable))
+            .and_then(|words| CeMapping::from_registers_for_arch(facts.arch(), words));
+        let ce = match mapping {
+            Some(mapping) => CeState::Loaded(mapping),
+            None => CeState::Unknown,
+        };
+        facts.ce = ce;
+        true
+    }
+
     /// A file of the device node was released. With the last one the GPU is detached and
     /// every device bound to it is freed, whichever client owns it (the public
     /// `RmShutdownAdapter` deletes the devices of all clients before detaching the GPU).

@@ -2027,6 +2027,20 @@ pub(crate) unsafe fn activate_runtime(
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
+        // The CE bring-up ran again before this start and may have left another PCE-LCE
+        // map than the one the attach read stored (#500). Read the map back and let the
+        // CE facts follow it. A register that does not answer makes the map unknown.
+        {
+            use nv_rs_core::rmapi::providers::kernel_ce;
+            let mut words = [0u32; kernel_ce::REGISTERS.len()];
+            let mut answered = true;
+            for (word, &offset) in words.iter_mut().zip(kernel_ce::REGISTERS.iter()) {
+                answered &= nv_rs_pci_read32(pci, u64::from(offset), word) == 0;
+            }
+            // The control and UVM paths read the facts holding the node mutex.
+            let _node_lock = NodeLock::acquire();
+            node.gpu_ce_registers_after_start(gpu_id, answered.then_some(&words));
+        }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
