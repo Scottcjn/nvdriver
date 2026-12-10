@@ -4541,6 +4541,32 @@ fn ce_all_caps_gv100(active_nvlink_mask: u32, mapping: &CeMapping, params: &mut 
     status::OK
 }
 
+/// GV100 `0x20802a02` `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (8 bytes: engine type, PCE mask)
+/// from the map the GPU holds.
+///
+/// `[A]` 580.178.04 `_nv057488rm`: the engine type less 9 (`COPY0`) above 19 is
+/// `INVALID_ARGUMENT`. A CE object (GPU+0x2130) that is absent or stubbed (+0x488) is
+/// `NOT_SUPPORTED` and leaves the mask alone. Otherwise the mask is what the CE HAL entry
+/// +0x300 returns ([`CeMapping::pce_mask`]).
+///
+/// The stubbed engines are the ones [`CeMapping::stubbed`] gives, as for the engine list
+/// and [`gv100_ce_caps`]. The short-buffer answer is the one this control always gave.
+pub fn gv100_ce_pce_mask(mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_ARGUMENT;
+    }
+    let engine = get(params, 0);
+    if !(9..29).contains(&engine) {
+        return status::INVALID_ARGUMENT;
+    }
+    let lce = (engine - 9) as usize;
+    if lce >= kernel_ce::LCE_COUNT || (mapping.stubbed() >> lce) & 1 != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 4, mapping.pce_mask(lce));
+    status::OK
+}
+
 /// Device-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes).
 ///
 /// Physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only, `active_nvlink_mask == 0`):
@@ -11377,6 +11403,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
             },
+            // A GV100 whose map was read answers from it (#500). Other chips, and a GV100
+            // with no map, keep the `ctrl_ext3` reply.
+            ctrl_ext3::CMD_CE_2A02
+                if let (true, CeState::Loaded(mapping)) = (gpu.is_gv100(), gpu.ce) =>
+            {
+                gv100_ce_pce_mask(&mapping, params)
+            }
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.

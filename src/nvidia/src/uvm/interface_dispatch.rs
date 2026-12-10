@@ -3568,13 +3568,14 @@ mod tests {
                 );
             }
         }
-        // Record 13 with trained links: [2,3,4,4,5,5,6,7,f], GRCE 0/1 share LCE 4/5.
+        // Record 13 with trained links: [2,3,4,4,5,5,6,7,f], GRCE 0/1 share LCE 4/5 and
+        // report their PCEs, as `0x20802a02` does.
         let caps = query(13, 0x3f);
         let p2p = BASE | ce_cap_bits::NVLINK_P2P;
         let grce = BASE | ce_cap_bits::GRCE | ce_cap_bits::SHARED;
         let expected = [
-            (grce, 0),
-            (grce, 0),
+            (grce, 0x0c),
+            (grce, 0x30),
             (BASE | ce_cap_bits::SYSMEM_READ, 1 << 0),
             (BASE | ce_cap_bits::SYSMEM_WRITE, 1 << 1),
             (p2p | ce_cap_bits::SHARED, 0x0c),

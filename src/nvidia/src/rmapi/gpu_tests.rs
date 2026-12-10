@@ -2211,6 +2211,98 @@ fn gv100_ce_all_caps_present_mask_follows_the_installed_map() {
     assert_eq!((params[0x80], &params[6..8]), (0x07, &[0u8, 0][..]));
 }
 
+/// `0x20802a02` on a GV100 answers from the map the GPU holds, like the engine list and
+/// `CE_GET_ALL_CAPS`. With record 0 installed (#500) LCE 2 is PCE 1, not the PCE 0 of the
+/// map the driver bonded before.
+#[test]
+fn gv100_ce_pce_mask_follows_the_installed_map() {
+    const NOT_SUPPORTED: u32 = 0x56;
+    const INVALID_ARGUMENT: u32 = 0x1f;
+    let attach = |index: usize| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        let map = crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG[index].map_words();
+        values[2..2 + map.len()].copy_from_slice(&map);
+        node.gpu_attach_registers(0, &values).unwrap();
+        assert_eq!(
+            node.gpus.facts(0xb300).unwrap().ce,
+            CeState::Loaded(gv100_ce_record_mapping(index))
+        );
+        node
+    };
+    let masks = |index: usize| {
+        let mut node = attach(index);
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        // NV2080_ENGINE_TYPE_COPY0 is 9. Engine 8 and engine 29 are not copy engines.
+        let reply: Vec<(u32, u32)> = (8u32..=29)
+            .map(|engine| {
+                let mut request = [0u8; 0x20];
+                request[0..4].copy_from_slice(&client.to_le_bytes());
+                request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+                request[8..12].copy_from_slice(&0x2080_2a02u32.to_le_bytes());
+                request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+                request[24..28].copy_from_slice(&8u32.to_le_bytes());
+                let call = Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                let mut params = std::vec![0xa5u8; 8];
+                params[..4].copy_from_slice(&engine.to_le_bytes());
+                let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+                assert_eq!(rc, 0);
+                assert_eq!(word(&params, 0), engine);
+                (word(&reply, 28), word(&params, 4))
+            })
+            .collect();
+        reply
+    };
+    // Record 0, [f,2,3,0,1,f,f,f,f]: LCE 0..3 are PCE 3, 4, 1, 2. LCE 4..7 have no PCE.
+    let reply = masks(0);
+    assert_eq!(reply[0].0, INVALID_ARGUMENT);
+    assert_eq!(
+        &reply[1..5],
+        &[(0, 1 << 3), (0, 1 << 4), (0, 1 << 1), (0, 1 << 2)]
+    );
+    for (engine, &(status, mask)) in reply.iter().enumerate().skip(5).take(16) {
+        assert_eq!(
+            (status, mask),
+            (NOT_SUPPORTED, 0xa5a5_a5a5),
+            "engine {}",
+            engine + 8
+        );
+    }
+    assert_eq!(reply[21].0, INVALID_ARGUMENT);
+    // Record 13, [2,3,4,4,5,5,6,7,f] with GRCE 0/1 sharing LCE 4/5: a GRCE with no PCE of
+    // its own reports the PCEs of the LCE it shares (`_nv018887rm`).
+    let reply = masks(13);
+    assert_eq!(
+        &reply[1..9],
+        &[
+            (0, 0x0c),
+            (0, 0x30),
+            (0, 1 << 0),
+            (0, 1 << 1),
+            (0, 0x0c),
+            (0, 0x30),
+            (0, 1 << 6),
+            (0, 1 << 7)
+        ]
+    );
+    assert_eq!(reply[9].0, NOT_SUPPORTED);
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];
