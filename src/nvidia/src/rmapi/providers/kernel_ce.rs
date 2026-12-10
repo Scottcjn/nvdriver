@@ -331,6 +331,18 @@ impl CeMapping {
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0
     }
+
+    /// Whether LCE `lce` reports `NV2080_CTRL_CE_CAPS_CE_SHARED`: a GRCE whose `GRCE_CONFIG`
+    /// has `GRCE_SHARED` set, or the LCE such a GRCE names.
+    ///
+    /// `[A]` 580.178.04 `_nv019005rm` (the OBJCE HAL entry +0x2a0 with the GV100 register
+    /// layout, called by `_nv018962rm`): for each `GRCE_CONFIG(i)` with bit 30 set, true
+    /// when the engine is GRCE `i` or `GRCE_CONFIG(i) & 0xf` is the engine.
+    pub fn shared(&self, lce: usize) -> bool {
+        self.grce.iter().enumerate().any(|(grce, &word)| {
+            word & GRCE_SHARED != 0 && (grce == lce || (word & 0xf) as usize == lce)
+        })
+    }
 }
 
 /// The class database after KernelCE StateLoad.

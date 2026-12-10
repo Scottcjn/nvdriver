@@ -4512,18 +4512,27 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
 /// never present, whatever `active_nvlink_mask` says: with record 0 installed and links
 /// trained, LCE 4..7 are not listed.
 ///
-/// The cap words are the captured ones ([`ce_all_caps`]). The link state still bounds
+/// The cap words are the captured ones ([`ce_all_caps`]), except `CE_SHARED` (`0x0002`),
+/// which also comes from the map ([`CeMapping::shared`], `_nv018962rm` -> `_nv019005rm`): a
+/// GRCE whose `GRCE_CONFIG` is shared, and the LCE it names. With record 13 that is the
+/// captured `0x01e3` for LCE 0/1 and `0x01f2` for LCE 4/5. With record 0 no GRCE shares, so
+/// LCE 0/1 are `0x01e1`. The link state still bounds
 /// LCE 4..7, the engines that carry `NVLINK_P2P`: `_nv039699rm` -> `_nv039741rm` sets that
 /// bit only with a KernelNvlink, and with no active link the reply keeps the four engines it
 /// always had even if the map backs more (a cold card's 1:1 map).
 pub fn gv100_ce_caps(active_nvlink_mask: u32, mapping: &CeMapping) -> (u8, [u16; 8]) {
+    const CE_SHARED: u16 = 0x0002;
     let by_links: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
     let present = !mapping.stubbed() & by_links;
     let mut caps = GV100_CE_CAPS;
     for (lce, cap) in caps.iter_mut().enumerate() {
-        if (present >> lce) & 1 == 0 {
-            *cap = 0;
-        }
+        *cap = if (present >> lce) & 1 == 0 {
+            0
+        } else if mapping.shared(lce) {
+            *cap | CE_SHARED
+        } else {
+            *cap & !CE_SHARED
+        };
     }
     (present as u8, caps)
 }

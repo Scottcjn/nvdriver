@@ -3552,7 +3552,8 @@ mod tests {
         for links in [0, 0x3f] {
             // Record 0: [f,2,3,0,1,f,f,f,f].
             let caps = query(0, links);
-            let grce = BASE | ce_cap_bits::GRCE | ce_cap_bits::SHARED;
+            // Neither GRCE shares another LCE in record 0.
+            let grce = BASE | ce_cap_bits::GRCE;
             let expected = [
                 (grce, 1 << 3),
                 (grce, 1 << 4),

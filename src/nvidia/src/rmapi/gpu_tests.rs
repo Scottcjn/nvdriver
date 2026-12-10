@@ -2186,9 +2186,14 @@ fn gv100_ce_all_caps_present_mask_follows_the_installed_map() {
     // Record 0 with trained links: four engines, and no entry for the ones it does not back.
     let (present, caps) = reply(0, 0x3f);
     assert_eq!(present, 0x0f);
-    assert_eq!(caps, [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0, 0, 0, 0]);
+    // Its GRCEs have their own PCEs and GRCE_CONFIG is 0: not SHARED (`_nv019005rm`).
+    assert_eq!(caps, [0x01e1, 0x01e1, 0x03e4, 0x03e8, 0, 0, 0, 0]);
     // The same reply as with no link at all.
     assert_eq!(reply(0, 0), (present, caps));
+    // Record 3: GRCE 0 shares LCE 1. Both are SHARED, the GRCE and the LCE it names.
+    let (present, caps) = reply(3, 0x3f);
+    assert_eq!(present, 0x0f);
+    assert_eq!(caps, [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0, 0, 0, 0]);
     // A map that backs LCE 4..7 with trained links (record 13): the mesh reply, as before.
     let (present, caps) = reply(13, 0x3f);
     assert_eq!(present, 0xff);
