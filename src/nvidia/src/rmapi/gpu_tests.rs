@@ -383,7 +383,15 @@ struct VaReplies {
     /// Last address of a grows-down 64 KiB virtual range in the default space, and of
     /// one in the index-3 alias of it.
     top_range_last: [u64; 2],
+    /// The big page geometry ([`BigPageCaps`]) of the device default space, of its
+    /// index-3 alias, and of new 0x90f1 spaces that ask for `bigPageSize` 0, 64 KiB and
+    /// 128 KiB.
+    big_page_caps: [BigPageCaps; 5],
 }
+
+/// From a 0x801806 reply: bigPageSize, pdeCoverageBitCount, idealVRAMPageSize, the big
+/// and the 4 KiB page-table format (bytes, coverage) and supportedPageSizeMask.
+type BigPageCaps = (u32, u32, u32, [u32; 4], u64);
 
 fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
     let mut node = Box::new(Node::new());
@@ -420,10 +428,11 @@ fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
         assert_eq!((rc, word(&reply, 28)), (0, 0), "va caps on {boot0:#x}");
         caps
     };
-    let space = |node: &mut Node, index: u32, size: u64| {
+    let space_of = |node: &mut Node, index: u32, size: u64, big_page: u32| {
         let mut params = [0u8; super::vaspace::PARAMS_BYTES];
         params[0..4].copy_from_slice(&index.to_le_bytes());
         params[8..16].copy_from_slice(&size.to_le_bytes());
+        params[32..36].copy_from_slice(&big_page.to_le_bytes());
         params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
         let call = Call {
             caller: who,
@@ -444,6 +453,21 @@ fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
             u64::from_le_bytes(block[8..16].try_into().unwrap()),
         )
     };
+    let space = |node: &mut Node, index: u32, size: u64| space_of(node, index, size, 0);
+    let big_page_of = |caps: &[u8]| -> BigPageCaps {
+        (
+            word(caps, 12),
+            word(caps, 4),
+            word(caps, 24),
+            [
+                word(caps, 28),
+                word(caps, 32),
+                word(caps, 36),
+                word(caps, 40),
+            ],
+            u64::from_le_bytes(caps[184..192].try_into().unwrap()),
+        )
+    };
     let caps = va_caps(&mut node, 0);
     let default_caps = (
         word(&caps, 0),
@@ -459,7 +483,8 @@ fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
     );
     let (status, alias, _) = space(&mut node, 3, 0);
     assert_eq!(status, 0, "alias on {boot0:#x}");
-    let alias_bits = word(&va_caps(&mut node, alias), 0);
+    let alias_caps = va_caps(&mut node, alias);
+    let alias_bits = word(&alias_caps, 0);
     let (status, _, whole_size) = space(&mut node, 0, 0);
     assert_eq!(status, 0, "whole space on {boot0:#x}");
     // Base 1 MiB and this size put the limit exactly on bit 40.
@@ -492,48 +517,184 @@ fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
         }
     };
     let top_range_last = [top_of(0), top_of(alias)];
+    let mut new_space_caps = |big_page: u32| {
+        let (status, handle, _) = space_of(&mut node, 0, 0, big_page);
+        assert_eq!(status, 0, "space with big page {big_page:#x} on {boot0:#x}");
+        big_page_of(&va_caps(&mut node, handle))
+    };
+    let big_page_caps = [
+        big_page_of(&caps),
+        big_page_of(&alias_caps),
+        new_space_caps(0),
+        new_space_caps(0x1_0000),
+        new_space_caps(0x2_0000),
+    ];
     VaReplies {
         default_caps,
         alias_bits,
         whole_size,
         past_bit_39,
         top_range_last,
+        big_page_caps,
     }
 }
 
+/// 0x801806 geometry of a version 1 space with 64 KiB and with 128 KiB big pages.
+const V1_BIG_64K: BigPageCaps = (
+    0x1_0000,
+    26,
+    0x1_0000,
+    [0x2000, 0x400_0000, 0x2_0000, 0x400_0000],
+    0x1_1000,
+);
+const V1_BIG_128K: BigPageCaps = (
+    0x2_0000,
+    27,
+    0x2_0000,
+    [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+    0x2_1000,
+);
+
 /// GM10x and GM20x (arch 0x110 / 0x120) have the 40-bit version 1 GMMU format; stock
 /// `_nv034588rm` and `_nv034563rm` read the width from the root level `_nv040761rm` fills.
-/// Before this the GV100 numbers were given out on every chip, and a client placed
-/// mappings just under bit 49, which a version 1 page table cannot hold.
+/// Before this the GV100 numbers were given out on every chip, which is the wrong reply
+/// for the format: a version 1 page table holds nothing above bit 39.
+///
+/// The big page size of a space that names none differs inside the family. GM20x keeps
+/// 64 KiB (not measured on silicon; its instance block selects the size per space,
+/// `ChipProfile::supports_per_vas_big_page`). GM10x is in
+/// `gm10x_spaces_that_name_no_big_page_get_128k`.
 #[test]
 fn maxwell_va_spaces_are_40_bits_wide() {
-    for (boot0, device_id) in [
-        (0x1170_00a2, 0x1380), // GM107, GTX 750 Ti
-        (0x1180_00a1, 0x1340), // GM108
-        (0x1200_00a1, 0x17c8), // GM200, GTX 980 Ti
-        (0x1240_00a1, 0x13c2), // GM204, GTX 970
-        (0x1260_00a1, 0x1401), // GM206, GTX 960
+    for (boot0, device_id, default_big) in [
+        (0x1170_00a2, 0x1380, V1_BIG_128K), // GM107, GTX 750 Ti
+        (0x1180_00a1, 0x1340, V1_BIG_128K), // GM108
+        (0x1200_00a1, 0x17c8, V1_BIG_64K),  // GM200, GTX 980 Ti
+        (0x1240_00a1, 0x13c2, V1_BIG_64K),  // GM204, GTX 970
+        (0x1260_00a1, 0x1401, V1_BIG_64K),  // GM206, GTX 960
     ] {
+        let (_, pde_bits, _, tables, page_sizes) = default_big;
         assert_eq!(
             va_replies(boot0, device_id),
             VaReplies {
-                default_caps: (
-                    40,
-                    26,
-                    [0x2000, 1 << 26, 0x2_0000, 1 << 26],
-                    0x2_0000,
-                    0x1_1000
-                ),
+                default_caps: (40, pde_bits, tables, 0x2_0000, page_sizes),
                 alias_bits: 40,
                 whole_size: 0xff_fff0_0000,
                 past_bit_39: status::INVALID_ARGUMENT.0,
                 // The two ranges share one space: the second sits under the first.
                 top_range_last: [0xff_ffff_ffff, 0xff_fffe_ffff],
+                // An explicit size is reported as asked on both kinds of chip.
+                big_page_caps: [
+                    default_big,
+                    default_big,
+                    default_big,
+                    V1_BIG_64K,
+                    V1_BIG_128K
+                ],
             },
             "boot0 {boot0:#x}"
         );
     }
 }
+
+/// Stock 580.178.04 on bare metal, four Tesla M10 dies and a Quadro K1200 (all GM107),
+/// 0x801806 asked by a small RM client (#1185): the device default space (`hVASpace` 0)
+/// and a new `FERMI_VASPACE_A` with `bigPageSize` 0 answer with 128 KiB big pages, 27
+/// coverage bits, a 0x2000-byte big table and a 0x4_0000-byte 4 KiB table over
+/// 0x800_0000, `idealVRAMPageSize` 0x2_0000 and `supportedPageSizeMask` 0x2_1000. An
+/// explicit 64 KiB request is accepted and answered with the 64 KiB geometry, an
+/// explicit 128 KiB one with the default's.
+///
+/// GM108 is the same HAL family (arch 0x11, no per-space big page bit) and follows GM107;
+/// it was not measured.
+#[test]
+fn gm10x_spaces_that_name_no_big_page_get_128k() {
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x13bd), // GM107, Tesla M10
+        (0x1170_00a2, 0x13bc), // GM107, Quadro K1200
+        (0x1180_00a1, 0x1340), // GM108
+    ] {
+        let replies = va_replies(boot0, device_id);
+        // vaBitCount, coverage, table formats, compressionPageSize, page size mask.
+        assert_eq!(
+            replies.default_caps,
+            (
+                40,
+                27,
+                [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+                0x2_0000,
+                0x2_1000
+            ),
+            "boot0 {boot0:#x}"
+        );
+        let stock_128k = (
+            0x2_0000, // bigPageSize
+            27,       // pdeCoverageBitCount
+            0x2_0000, // idealVRAMPageSize
+            [0x2000, 0x800_0000, 0x4_0000, 0x800_0000],
+            0x2_1000, // supportedPageSizeMask
+        );
+        let stock_64k = (
+            0x1_0000,
+            26,
+            0x1_0000,
+            [0x2000, 0x400_0000, 0x2_0000, 0x400_0000],
+            0x1_1000,
+        );
+        // Device default, its index-3 alias, then bigPageSize 0, 64 KiB, 128 KiB.
+        assert_eq!(
+            replies.big_page_caps,
+            [stock_128k, stock_128k, stock_128k, stock_64k, stock_128k],
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
+/// The default big page rule and `ChipProfile` agree on which chips have the per-space
+/// big page bit: 128 KiB by default exactly where the profile says there is none.
+#[test]
+fn default_big_page_follows_the_per_space_big_page_profile() {
+    use crate::gpu::legacy_hal::chip::profile_for_arch_impl;
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a1, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1300_00a1, 0x15f8),
+        (0x1320_00a1, 0x1b06),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gsp_gpu(0, 0xb300, device_id, boot0)).unwrap();
+        let facts = node.gpus.facts(0xb300).unwrap();
+        let [arch, implementation, _] = facts.arch();
+        let profile = profile_for_arch_impl((arch >> 4) as u8, implementation as u8)
+            .unwrap_or_else(|| panic!("no profile for {boot0:#x}"));
+        let expected = if profile.supports_per_vas_big_page {
+            0x1_0000
+        } else {
+            0x2_0000
+        };
+        assert_eq!(facts.default_big_page(), expected, "boot0 {boot0:#x}");
+        assert_eq!(facts.default_space().big_page, expected, "boot0 {boot0:#x}");
+    }
+}
+
+/// 0x801806 geometry of a 49-bit space with 64 KiB and with 128 KiB big pages.
+const V2_BIG_64K: BigPageCaps = (
+    0x1_0000,
+    21,
+    0x1_0000,
+    [0x100, 0x20_0000, 0x1000, 0x20_0000],
+    0x21_1000,
+);
+const V2_BIG_128K: BigPageCaps = (
+    0x2_0000,
+    21,
+    0x2_0000,
+    [0x80, 0x20_0000, 0x1000, 0x20_0000],
+    0x22_1000,
+);
 
 /// Pascal, Volta and the GSP-RM families answer exactly as before.
 #[test]
@@ -564,6 +725,7 @@ fn va_spaces_of_other_families_keep_the_49_bit_replies() {
                 whole_size: 0x1_ffff_fff0_0000,
                 past_bit_39: status::OK.0,
                 top_range_last: [0x1_ffff_ffff_ffff, 0x1_ffff_fffe_ffff],
+                big_page_caps: [V2_BIG_64K, V2_BIG_64K, V2_BIG_64K, V2_BIG_64K, V2_BIG_128K],
             },
             "boot0 {boot0:#x}"
         );

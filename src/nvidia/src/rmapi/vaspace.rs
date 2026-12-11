@@ -38,8 +38,16 @@
 //! VA_INTERNAL_LIMIT (0x80, a limit below the internal range is refused); the default
 //! address space of a device made with VA flags or a VA size. On a version 1 chip the
 //! constructor accepts a MIRRORED space (its check is "the format is version 1"); it is
-//! still refused here on every chip. Which big page size a version 1 chip gives a space
-//! that names none is not established either; 64 KiB is assumed as on GV100.
+//! still refused here on every chip.
+//!
+//! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
+//! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,
+//! bare metal, #1185) give 128 KiB, 27 coverage bits and a 0x4_0000-byte 4 KiB table for
+//! the device default and for a new space with `bigPageSize` 0. No such reply exists for
+//! GM20x; it keeps the 64 KiB of GV100. Stock also accepts an explicit 64 KiB request on
+//! GM107 and reports the 64 KiB geometry, as [`construct`] does; whether the MMU then
+//! walks that space with 64 KiB pages is not established (GM10x has no per-space big
+//! page bit in the instance block, `ChipProfile::supports_per_vas_big_page`).
 use crate::gpu::chip_arch::MmuFormat;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -98,6 +106,21 @@ pub const fn va_limit_max(format: MmuFormat) -> u64 {
     (1 << va_bits(format)) - 1
 }
 
+/// Big page size of a space whose constructor block names none (`bigPageSize` 0), and of
+/// the default space of a device. `per_space_big_page` is whether the chip's instance
+/// block selects the big page size per space (`ChipProfile::supports_per_vas_big_page`:
+/// GM20x and later; GM107 and GM108 have one chip-wide setting).
+///
+/// Version 1 without the per-space bit (GM10x): 128 KiB, read from stock's 0x801806
+/// replies on GM107 silicon (see the module text). Everything else: 64 KiB, established
+/// on GV100 and not measured on GM20x.
+pub const fn default_big_page(format: MmuFormat, per_space_big_page: bool) -> u32 {
+    match format {
+        MmuFormat::Ver1 if !per_space_big_page => BIG_PAGE_128K,
+        MmuFormat::Ver1 | MmuFormat::Ver2 | MmuFormat::Ver3 => BIG_PAGE_64K,
+    }
+}
+
 /// `NV_DEVICE_ALLOCATION_VAMODE_*` of the device a space belongs to.
 pub const VAMODE_OPTIONAL: u32 = 0;
 pub const VAMODE_SINGLE: u32 = 1;
@@ -140,10 +163,12 @@ impl VaSpace {
         externally_owned: false,
         fault_capable: false,
     };
-    /// [`Self::DEVICE_DEFAULT`] on a chip of this format.
-    pub const fn device_default(format: MmuFormat) -> Self {
+    /// [`Self::DEVICE_DEFAULT`] on a chip of this format, with the chip's
+    /// [`default_big_page`].
+    pub const fn device_default(format: MmuFormat, big_page: u32) -> Self {
         Self {
             limit: va_limit_max(format),
+            big_page,
             ..Self::DEVICE_DEFAULT
         }
     }
@@ -169,14 +194,15 @@ fn flags_refused(flags: u32) -> bool {
 }
 
 /// The VaSpaceApi constructor for a caller without kernel privilege. `device_mode` is the
-/// VA mode of the device above the object, `device_default` its default space and `format`
-/// the GMMU format of its chip. On success `vaBase` and `vaSize` of the block are rewritten;
-/// nothing else is.
+/// VA mode of the device above the object, `device_default` its default space, `format`
+/// the GMMU format of its chip and `default_big` the chip's [`default_big_page`]. On
+/// success `vaBase` and `vaSize` of the block are rewritten; nothing else is.
 pub fn construct(
     params: &mut [u8],
     device_mode: u32,
     device_default: Option<&VaSpace>,
     format: MmuFormat,
+    default_big: u32,
 ) -> Result<Constructed, NvStatus> {
     if params.len() < PARAMS_BYTES {
         return Err(status::INVALID_ARGUMENT);
@@ -231,7 +257,7 @@ pub fn construct(
             let space = VaSpace {
                 start,
                 limit,
-                big_page: if big == 0 { BIG_PAGE_64K } else { big },
+                big_page: if big == 0 { default_big } else { big },
                 externally_owned: flags & FLAG_EXTERNALLY_OWNED != 0,
                 fault_capable: flags & FLAG_PAGE_FAULTING != 0,
             };
@@ -437,14 +463,16 @@ mod tests {
     fn workload_address_spaces() {
         // The channel space: externally owned with page faulting, base 0x1000.
         let mut params = block(0, 0x48, 0, 0x1000);
-        let Ok(Constructed::New(space)) = construct(&mut params, 2, None, MmuFormat::Ver2) else {
+        let Ok(Constructed::New(space)) =
+            construct(&mut params, 2, None, MmuFormat::Ver2, BIG_PAGE_64K)
+        else {
             panic!("refused");
         };
         assert!(space.externally_owned && space.fault_capable);
         assert_eq!(quad(&params, 8), 0x1_ffff_ffff_f000);
         // The RM-managed space at 0x5000000.
         let mut params = block(0, 0, 0, 0x500_0000);
-        assert!(construct(&mut params, 2, None, MmuFormat::Ver2).is_ok());
+        assert!(construct(&mut params, 2, None, MmuFormat::Ver2, BIG_PAGE_64K).is_ok());
         assert_eq!(quad(&params, 8), 0x1_ffff_fb00_0000);
         let mut caps = [0xa5u8; VA_CAPS_BYTES];
         assert_eq!(va_caps(&space, MmuFormat::Ver2, &mut caps), status::OK);
@@ -477,7 +505,14 @@ mod tests {
         {
             let mut params = block(0, 0, 0, 0);
             put(&mut params, 32, big);
-            let Ok(Constructed::New(space)) = construct(&mut params, 2, None, MmuFormat::Ver1)
+            // An explicit size is taken on either kind of version 1 chip.
+            let default_big = if big == BIG_PAGE_64K {
+                BIG_PAGE_128K
+            } else {
+                BIG_PAGE_64K
+            };
+            let Ok(Constructed::New(space)) =
+                construct(&mut params, 2, None, MmuFormat::Ver1, default_big)
             else {
                 panic!("refused");
             };
@@ -509,11 +544,54 @@ mod tests {
             );
         }
         assert_eq!(
-            VaSpace::device_default(MmuFormat::Ver1),
+            VaSpace::device_default(MmuFormat::Ver1, BIG_PAGE_64K),
             VaSpace {
                 limit: 0xff_ffff_ffff,
                 ..VaSpace::DEVICE_DEFAULT
             }
+        );
+    }
+    /// Stock 580.178.04 on GM107 silicon (four Tesla M10 dies and a Quadro K1200, #1185):
+    /// the device default space and a new space with `bigPageSize` 0 both answer 0x801806
+    /// with 128 KiB big pages. GM20x has no such measurement and keeps 64 KiB.
+    #[test]
+    fn a_gm10x_space_that_names_no_big_page_gets_128k() {
+        assert_eq!(default_big_page(MmuFormat::Ver1, false), BIG_PAGE_128K);
+        assert_eq!(default_big_page(MmuFormat::Ver1, true), BIG_PAGE_64K);
+        for format in [MmuFormat::Ver2, MmuFormat::Ver3] {
+            for per_space in [false, true] {
+                assert_eq!(default_big_page(format, per_space), BIG_PAGE_64K);
+            }
+        }
+        let gm10x = default_big_page(MmuFormat::Ver1, false);
+        let mut params = block(0, 0, 0, 0);
+        let Ok(Constructed::New(space)) = construct(&mut params, 2, None, MmuFormat::Ver1, gm10x)
+        else {
+            panic!("refused");
+        };
+        // bigPageSize of the block stays 0: the constructor rewrites only vaBase and vaSize.
+        assert_eq!(word(&params, 32), 0);
+        assert_eq!(space, VaSpace::device_default(MmuFormat::Ver1, gm10x));
+        assert_eq!(
+            caps_words(&space, MmuFormat::Ver1),
+            (
+                [
+                    40,         // vaBitCount
+                    27,         // pdeCoverageBitCount
+                    1,          // num4KPageTableFormats
+                    0x2_0000,   // bigPageSize
+                    0x2_0000,   // compressionPageSize
+                    1,          // dualPageTableSupported
+                    0x2_0000,   // idealVRAMPageSize
+                    0x2000,     // big page table bytes
+                    0x800_0000, // and what it covers
+                    0x4_0000,   // 4 KiB page table bytes
+                    0x800_0000,
+                ],
+                0x10_0000, // vaRangeLo
+                0,
+                0x2_1000, // supportedPageSizeMask
+            )
         );
     }
     /// `_nv034563rm`: a limit above `(1 << (virtAddrBitHi + 1)) - 1` of the root level is
@@ -523,16 +601,16 @@ mod tests {
         let whole = |format| (1u64 << va_bits(format)) - 0x10_0000;
         for format in [MmuFormat::Ver1, MmuFormat::Ver2, MmuFormat::Ver3] {
             let mut params = block(0, 0, whole(format), 0x10_0000);
-            assert!(construct(&mut params, 2, None, format).is_ok());
+            assert!(construct(&mut params, 2, None, format, BIG_PAGE_64K).is_ok());
             let mut params = block(0, 0, whole(format) + 1, 0x10_0000);
             assert_eq!(
-                construct(&mut params, 2, None, format),
+                construct(&mut params, 2, None, format, BIG_PAGE_64K),
                 Err(status::INVALID_ARGUMENT)
             );
         }
         // One byte past bit 39 is the first limit a version 1 chip refuses.
         let mut params = block(0, 0, whole(MmuFormat::Ver1) + 1, 0x10_0000);
-        assert!(construct(&mut params, 2, None, MmuFormat::Ver2).is_ok());
+        assert!(construct(&mut params, 2, None, MmuFormat::Ver2, BIG_PAGE_64K).is_ok());
         assert_eq!(va_bits(MmuFormat::Ver1), 40);
     }
     /// The numbers the GV100 oracle established stay as they are for every other format.
@@ -542,7 +620,9 @@ mod tests {
             for big in [BIG_PAGE_64K, BIG_PAGE_128K] {
                 let mut params = block(0, 0, 0, 0);
                 put(&mut params, 32, big);
-                let Ok(Constructed::New(space)) = construct(&mut params, 2, None, format) else {
+                let Ok(Constructed::New(space)) =
+                    construct(&mut params, 2, None, format, BIG_PAGE_64K)
+                else {
                     panic!("refused");
                 };
                 assert_eq!((space.start, space.limit), (0x10_0000, (1 << 49) - 1));
@@ -568,7 +648,10 @@ mod tests {
                     )
                 );
             }
-            assert_eq!(VaSpace::device_default(format), VaSpace::DEVICE_DEFAULT);
+            assert_eq!(
+                VaSpace::device_default(format, default_big_page(format, true)),
+                VaSpace::DEVICE_DEFAULT
+            );
         }
         assert_eq!(VaSpace::DEVICE_DEFAULT.limit, 0x1_ffff_ffff_ffff);
     }

@@ -3122,6 +3122,20 @@ impl GpuFacts {
         ArchFamily::from_boot42_arch(self.arch()[0] >> 4)
             .map_or(MmuFormat::Ver2, ArchFamily::mmu_format)
     }
+    /// Big page size of a space that names none on this chip (`vaspace::default_big_page`).
+    /// GM10x (arch 0x11: GM107, GM108) is the family whose instance block has no
+    /// per-space big page bit (`ChipProfile::supports_per_vas_big_page`).
+    pub fn default_big_page(&self) -> u32 {
+        let family = ArchFamily::from_boot42_arch(self.arch()[0] >> 4);
+        vaspace::default_big_page(
+            self.mmu_format(),
+            !matches!(family, Some(ArchFamily::Maxwell1)),
+        )
+    }
+    /// The space a device of VA mode 0 or 1 is constructed with on this chip.
+    pub fn default_space(&self) -> VaSpace {
+        VaSpace::device_default(self.mmu_format(), self.default_big_page())
+    }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -7457,20 +7471,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some(format) = self
+        let Some((format, default_space)) = self
             .gpus
             .facts_mut(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(|facts| facts.mmu_format())
+            .map(|facts| (facts.mmu_format(), facts.default_space()))
         else {
             return status::NOT_SUPPORTED;
         };
-        let default =
-            (device.va_mode != 2 && device.va_plain).then_some(VaSpace::device_default(format));
+        let default = (device.va_mode != 2 && device.va_plain).then_some(default_space);
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
         }
-        let space = match vaspace::construct(params, device.va_mode, default.as_ref(), format) {
+        let space = match vaspace::construct(
+            params,
+            device.va_mode,
+            default.as_ref(),
+            format,
+            default_space.big_page,
+        ) {
             Ok(space) => space,
             Err(status) => return status,
         };
@@ -7616,7 +7635,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
-            VaSpace::device_default(format)
+            self.default_space(device)
         } else {
             match self.classes.find(device.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,
@@ -7639,7 +7658,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format.
     fn default_space(&self, device: &Entry) -> VaSpace {
-        VaSpace::device_default(self.mmu_format(device))
+        self.gpus
+            .facts(device.gpu_id)
+            .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
     }
 
     /// The device above the parent of a new object, with the GPU id.
