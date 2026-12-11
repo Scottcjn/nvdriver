@@ -683,12 +683,15 @@ fn a_failed_wait_leaves_no_pending_request() {
     assert!(!transport.last_execute_published());
 }
 
-/// Fails either the queue-head read or the doorbell write before any store occurs
-/// (matching `Io::write32`'s pre-store error contract).
+/// Fails one step of the post before any queue-head store occurs: the
+/// queue-head read, the command element copy, the bus flush or the doorbell
+/// write (matching `Io::write32`'s pre-store error contract).
 struct FailDoorbell {
     inner: Model,
     fail_head_read: bool,
     fail_head_write: bool,
+    fail_surface_write: bool,
+    fail_bus_flush: bool,
 }
 impl Io for FailDoorbell {
     type Timeout = ();
@@ -708,9 +711,15 @@ impl Io for FailDoorbell {
         self.inner.surface_read(offset, out)
     }
     fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if self.fail_surface_write {
+            return Err(NvStatus(0x40));
+        }
         self.inner.surface_write(offset, bytes)
     }
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        if self.fail_bus_flush {
+            return Err(NvStatus(0x40));
+        }
         self.inner.bus_flush()
     }
     fn timeout_start(&mut self) -> Result<(), NvStatus> {
@@ -740,6 +749,8 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         inner: model,
         fail_head_read: true,
         fail_head_write: false,
+        fail_surface_write: false,
+        fail_bus_flush: false,
     };
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
@@ -754,6 +765,8 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         inner: model2,
         fail_head_read: false,
         fail_head_write: true,
+        fail_surface_write: false,
+        fail_bus_flush: false,
     };
     let mut request2 = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
@@ -1039,4 +1052,135 @@ fn a_refusal_after_the_reply_cancels_nothing() {
     assert_eq!(transport.pending, None);
     assert_eq!(transport.cancelled_mask, 0);
     assert_eq!(command_free(&transport), before);
+}
+
+/// Every exit of the post before the queue-head store, in order: the head
+/// read, a head index outside the queue, the command element copy, the bus
+/// flush, and a doorbell write the provider refused before the store.
+const UNPUBLISHED_EXITS: [fn(&mut FailDoorbell); 5] = [
+    |io| io.fail_head_read = true,
+    |io| {
+        io.inner.registers.insert(LPQ_HEAD, ELEMENTS);
+    },
+    |io| io.fail_surface_write = true,
+    |io| io.fail_bus_flush = true,
+    |io| io.fail_head_write = true,
+];
+
+/// Runs one HSHUB update through each unpublished exit and returns the model.
+/// None of them may leave command memory reserved or a sequence cancelled.
+fn fail_before_the_doorbell(model: Model, transport: &mut Transport) -> Model {
+    let free = command_free(transport);
+    let cancelled = transport.cancelled_mask;
+    let mut io = FailDoorbell {
+        inner: model,
+        fail_head_read: false,
+        fail_head_write: false,
+        fail_surface_write: false,
+        fail_bus_flush: false,
+    };
+    for (exit, arrange) in UNPUBLISHED_EXITS.iter().enumerate() {
+        let head = io.inner.registers[&LPQ_HEAD];
+        arrange(&mut io);
+        let mut rpc = hshub_update();
+        assert_eq!(
+            transport.execute(&mut io, &mut rpc),
+            Err(NvStatus(0x40)),
+            "exit {exit}"
+        );
+        assert!(!transport.last_execute_published(), "exit {exit}");
+        assert_eq!(transport.pending, None, "exit {exit}");
+        assert_eq!(transport.cancelled_mask, cancelled, "exit {exit}");
+        assert_eq!(command_free(transport), free, "exit {exit}");
+        io.inner.registers.insert(LPQ_HEAD, head);
+        io.fail_head_read = false;
+        io.fail_head_write = false;
+        io.fail_surface_write = false;
+        io.fail_bus_flush = false;
+    }
+    io.inner
+}
+
+/// One request whose command memory is exactly `heap_bytes`, replied to on
+/// the first pass.
+fn execute_taking(model: &mut Model, transport: &mut Transport, heap_bytes: u32) -> NvStatus {
+    let mut rpc = hshub_update();
+    let scratch = heap_bytes as usize - rpc.len() - 0x17;
+    let tail = model.registers[&MSGQ_TAIL];
+    model.passes = 0;
+    model.replies = vec![(1, tail, 1, 0, 0, 0, 4)];
+    transport
+        .execute_with_scratch(model, Queue::Low, &mut rpc, scratch)
+        .unwrap()
+}
+
+/// A request that fails before the queue-head store was never visible to
+/// the PMU and has no pending or cancelled record, so no reply can return
+/// its command memory: the post gives it back. The next caller gets the
+/// whole heap without a teardown.
+#[test]
+fn a_request_that_fails_before_the_doorbell_returns_its_command_memory() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    assert_eq!(before, 0x200);
+    let mut model = fail_before_the_doorbell(model, &mut transport);
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, before),
+        NvStatus::OK
+    );
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The same exits for a successor admitted after a timeout, which the
+/// transport used to refuse before it allocated. The cancelled request keeps
+/// its own reservation; the failed successors keep none, so the rest of the
+/// heap stays usable and the late reply restores all of it.
+#[test]
+fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
+    let (model, mut transport, before) = timed_out_transport();
+    let held = command_free(&transport);
+    assert_eq!((before, held), (0x200, 0x1c0));
+    let mut model = fail_before_the_doorbell(model, &mut transport);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    assert_eq!(command_free(&transport), held);
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, held),
+        NvStatus::OK
+    );
+    assert_eq!(command_free(&transport), held);
+
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// After the queue-head store the PMU may own the command memory: a failure
+/// from there on releases nothing, and a request for the whole heap is
+/// refused until the reply arrives.
+#[test]
+fn a_failure_after_the_doorbell_keeps_the_command_memory() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut broken = Broken(model);
+    let mut rpc = hshub_update();
+    assert_eq!(
+        transport.execute(&mut broken, &mut rpc),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.last_execute_published());
+    assert_eq!(command_free(&transport), before - 0x40);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+
+    let mut model = broken.0;
+    let mut whole = hshub_update();
+    let scratch = before as usize - whole.len() - 0x17;
+    assert_eq!(
+        transport.execute_with_scratch(&mut model, Queue::Low, &mut whole, scratch),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(!transport.last_execute_published());
+    assert_eq!(command_free(&transport), before - 0x40);
 }
