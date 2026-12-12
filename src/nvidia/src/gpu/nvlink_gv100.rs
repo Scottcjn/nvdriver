@@ -984,6 +984,13 @@ pub struct Gv100PceLceTopoEntry {
 pub const GV100_TOPO_PCIE_IDX: usize = 0;
 pub const GV100_TOPO_4GPU_NV2_IDX: usize = 11;
 pub const GV100_TOPO_DEFAULT_NVLINK_IDX: usize = 13;
+/// The map programmed at bring-up and on a warm handoff, before NVLink training has found any
+/// peer: record `[0]`. Stock `580.178.04` runs CE auto-config at init with no discovered peers
+/// and writes `[0]` even on an NVLink-capable V100-SXM2 with MINION booted (BAR0 read on a
+/// V100-SXM2-16GB on a PCIe adapter: `PCE2LCE = f,2,3,0,1,f,f,f,f`, `GRCE = 0,0`). Training then
+/// selects the topology entry and reprograms the map with the CEs held in reset (`rmapi_engine`),
+/// so a GPU without NVLink peers keeps `[0]` instead of the 8-GPU cube map.
+pub const GV100_TOPO_BRINGUP_IDX: usize = GV100_TOPO_PCIE_IDX;
 
 pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 14] = [
     // [0] PCIe-only (0 NVLinks)
@@ -1246,8 +1253,9 @@ const PMC_BOOT_0_GV100: u32 = 0x1400_00a1;
 
 /// Before the first engine reset of a bring-up: if CE0..CE8 are still disabled in
 /// `NV_PMC_ENABLE` (as stock `nvidia.ko` leaves them on unload) and NVLink is present, writes
-/// the default NVLink PCE2LCE/GRCE map (`GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX]`)
-/// so the CEs come out of reset already bonded. Returns `true` when it wrote the map.
+/// the bring-up PCE2LCE/GRCE map (`GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_BRINGUP_IDX]`) if a
+/// different map is in place, so the CEs come out of reset already bonded. Returns `true` when
+/// it wrote the map. Stock leaves `[0]` behind, so after a stock handoff this writes nothing.
 ///
 /// The later `reset_and_configure_gv100_ce_pce2lce` then finds the map in place. Without
 /// this, a GPU handed over warm from stock (PCIe map `[f, 2, 3, 0, 1, f, f, f, f]`) can keep
@@ -1263,7 +1271,7 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> bool {
     if !has_nvlink_ioctrl(regs) || nvlink_is_fused_off(regs) {
         return false;
     }
-    let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX];
+    let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_BRINGUP_IDX];
     if gv100_pce2lce_matches(regs, entry) {
         return false;
     }
@@ -1525,7 +1533,8 @@ mod tests {
 
     #[test]
     fn prebond_writes_map_only_while_ce_are_disabled() {
-        // Stock unloaded: CE bits clear, PCIe map left behind.
+        // Stock unloaded: CE bits clear, record [0] left behind. That is the bring-up map, so
+        // there is nothing to write and the later configure skips the CE reset.
         let mut regs = CeRegs {
             pmc: 0x4200_1120,
             pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
@@ -1533,31 +1542,61 @@ mod tests {
             log: [(0, 0, 0); 32],
             n: 0,
         };
-        assert!(prebond_gv100_ce_pce2lce(&mut regs));
-        assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
-        assert_eq!(regs.grce, GV100_NVLINK_GRCE);
-        assert_eq!(regs.pmc, 0x4200_1120);
-        // Already bonded: nothing to do, and the later configure (after MC enables CEs) skips the CE reset.
         assert!(!prebond_gv100_ce_pce2lce(&mut regs));
+        assert_eq!(regs.n, 0);
         regs.pmc = 0x1fec_dff1;
         let mut delays = 0;
         reset_and_configure_gv100_ce_pce2lce(
             &mut regs,
-            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX],
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_BRINGUP_IDX],
             |_| delays += 1,
         )
         .unwrap();
         assert_eq!(delays, 0);
+        // CEs disabled with another map left behind (an earlier NVLink topology): write record
+        // [0] while the CEs are still held, and only once.
+        let mut regs = CeRegs {
+            pmc: 0x4200_1120,
+            pce2lce: GV100_NVLINK_PCE2LCE,
+            grce: GV100_NVLINK_GRCE,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        assert!(prebond_gv100_ce_pce2lce(&mut regs));
+        assert_eq!(
+            regs.pce2lce,
+            GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce
+        );
+        assert_eq!(regs.grce, [0, 0]);
+        assert_eq!(regs.pmc, 0x4200_1120);
+        assert!(!prebond_gv100_ce_pce2lce(&mut regs));
         // CEs running: never touch the map here.
         let mut regs = CeRegs {
             pmc: 0x1fec_dff1,
-            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
-            grce: [0, 0],
+            pce2lce: GV100_NVLINK_PCE2LCE,
+            grce: GV100_NVLINK_GRCE,
             log: [(0, 0, 0); 32],
             n: 0,
         };
         assert!(!prebond_gv100_ce_pce2lce(&mut regs));
         assert_eq!(regs.n, 0);
+    }
+
+    #[test]
+    fn bringup_map_is_the_stock_no_peer_map() {
+        // Stock 580.178.04 on a V100-SXM2 with NVLink enabled and MINION booted, no peers:
+        // 0x104034/38 = 0, 0x104040.. = f,2,3,0,1,f,f,f,f.
+        let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_BRINGUP_IDX];
+        assert_eq!(entry.pce2lce, [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf]);
+        assert_eq!(entry.grce_config, [0, 0]);
+        // Training with no peer found keeps it; a peer moves to its topology entry.
+        let none = select_gv100_pce2lce_topology(false, 0, 0, 0);
+        assert_eq!(
+            (none.pce2lce, none.grce_config),
+            (entry.pce2lce, entry.grce_config)
+        );
+        let nv6 = select_gv100_pce2lce_topology(false, 0, 6, 1);
+        assert_ne!(nv6.pce2lce, entry.pce2lce);
     }
 
     #[test]
