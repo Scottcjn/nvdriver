@@ -4917,55 +4917,65 @@ pub fn ce_all_caps_for_arch(
             status::OK
         }
         0x140 => {
-            // Volta (GV100): derive presentMask and per-LCE capabilities directly from the
-            // programmed `CeMapping` (`_nv018882rm` + `_nv039741rm`) so topologies with fewer
-            // than 8 LCEs (4-GPU NV2 `0x7f`, dual-V100 NV6 `0x3f`, dual-V100 NV2 `0x1f`,
-            // PCIe `0x0f`) never advertise stubbed 0-PCE LCEs (#486) and unshared 2-PCE P2P
-            // LCEs report `0x03f0` instead of `SHARED` `0x01f2`.
             clear(params);
-            let max_mask: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
-            let mut present = (!mapping.stubbed()) & max_mask;
-            if present == 0 {
-                present = max_mask;
-            }
-            for lce in 0..8usize {
-                if (present >> lce) & 1 == 0 {
-                    continue;
-                }
-                let shared = mapping.is_lce_shared(lce);
-                let pce_count = mapping.pce_mask_for_lce(lce).count_ones();
-                let bl_bits: u16 = if !shared {
-                    0x0300
-                } else {
-                    let pipelined = if pce_count <= 2 { 0x0100 } else { 0 };
-                    let nonpipelined = if pce_count == 1 { 0x0200 } else { 0 };
-                    pipelined | nonpipelined
-                };
-                let role_bits: u16 = match lce {
-                    0 | 1 => 0x0001,
-                    2 => 0x0004,
-                    3 => 0x0008,
-                    _ => {
-                        if active_nvlink_mask != 0 {
-                            0x0010
-                        } else {
-                            0
-                        }
-                    }
-                };
-                let cap: u16 = 0x00e0 | bl_bits | role_bits | if shared { 0x0002 } else { 0 };
-                if 2 * lce + 1 < params.len() {
+            let (present, words) = gv100_ce_caps(active_nvlink_mask, mapping);
+            for (lce, &cap) in words.iter().enumerate() {
+                if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
                     params[2 * lce] = (cap & 0xff) as u8;
                     params[2 * lce + 1] = (cap >> 8) as u8;
                 }
             }
             if params.len() >= 0x84 {
-                params[0x80] = present as u8;
+                params[0x80] = present;
             }
             status::OK
         }
         _ => ce_all_caps(active_nvlink_mask, params),
     }
+}
+
+/// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
+/// LCE `0..8` (zero for an LCE not present), derived from the programmed `CeMapping`
+/// (`_nv018882rm` + `_nv039741rm`) so topologies with fewer than 8 LCEs (4-GPU NV2 `0x7f`,
+/// dual-V100 NV6 `0x3f`, dual-V100 NV2 `0x1f`, PCIe `0x0f`) never advertise stubbed 0-PCE
+/// LCEs (#486) and unshared 2-PCE P2P LCEs report `0x03f0` instead of `SHARED` `0x01f2`.
+/// [`ce_all_caps_for_arch`] writes these as the control's bytes; the UVM copy-engine caps
+/// reply (`query_copy_engines_caps_with_rm_into`) reads the same words.
+pub fn gv100_ce_caps(active_nvlink_mask: u32, mapping: &CeMapping) -> (u8, [u16; 8]) {
+    let max_mask: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
+    let mut present = (!mapping.stubbed()) & max_mask;
+    if present == 0 {
+        present = max_mask;
+    }
+    let mut words = [0u16; 8];
+    for (lce, word) in words.iter_mut().enumerate() {
+        if (present >> lce) & 1 == 0 {
+            continue;
+        }
+        let shared = mapping.is_lce_shared(lce);
+        let pce_count = mapping.pce_mask_for_lce(lce).count_ones();
+        let bl_bits: u16 = if !shared {
+            0x0300
+        } else {
+            let pipelined = if pce_count <= 2 { 0x0100 } else { 0 };
+            let nonpipelined = if pce_count == 1 { 0x0200 } else { 0 };
+            pipelined | nonpipelined
+        };
+        let role_bits: u16 = match lce {
+            0 | 1 => 0x0001,
+            2 => 0x0004,
+            3 => 0x0008,
+            _ => {
+                if active_nvlink_mask != 0 {
+                    0x0010
+                } else {
+                    0
+                }
+            }
+        };
+        *word = 0x00e0 | bl_bits | role_bits | if shared { 0x0002 } else { 0 };
+    }
+    (present as u8, words)
 }
 
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)

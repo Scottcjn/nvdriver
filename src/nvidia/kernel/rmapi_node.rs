@@ -4791,6 +4791,38 @@ pub(crate) unsafe fn query_gpu_hw_facts(
     }
 }
 
+/// Runs `f` with the RM facts of `gpu_id` (`None` when the node or the GPU is absent),
+/// holding the node mutex for the whole call. The first open of a device node writes those
+/// facts (`nv_rs_rmapi_gpu_open`, the attach register read) holding only that mutex, so a
+/// reader under `nv_rs_rm_api_lock` alone could see a `CeState` half-stored.
+///
+/// # Safety
+/// The caller does not hold the node mutex. It may hold `nv_rs_rm_api_lock`: the lock order
+/// is `nv_rs_rm_api_lock`, then the node mutex, never the reverse.
+#[inline(never)]
+pub(crate) unsafe fn with_gpu_facts<T>(
+    gpu_id: Option<u32>,
+    f: impl FnOnce(Option<&nv_rs_core::rmapi::gpu::GpuFacts>) -> T,
+) -> T {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let node = RMAPI_NODE_PTR;
+        let facts = match gpu_id {
+            Some(id) if valid(node) => (&*node).gpus.facts(id),
+            _ => None,
+        };
+        let out = f(facts);
+        nv_rs_rmapi_node_unlock();
+        out
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        f(None)
+    }
+}
+
 /// Dedicated internal RM client ID owning display scanout VRAM buffers allocated by
 /// `nvidia_rs_modeset.ko` out of `ControlNode.classes.memory`.
 #[cfg(not(nv_rs_edu_guest))]
