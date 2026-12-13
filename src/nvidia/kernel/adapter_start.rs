@@ -1330,12 +1330,15 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3 && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() } {
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() } {
             // CEs were left disabled with another PCE2LCE map (warm handoff, #134): bond the
             // bring-up record (#500) before they run. If it does not read back, stop here,
             // before the engine reset releases the CEs; teardown restores the saved
             // NV_PMC_ENABLE, which has every CE bit clear, so they stay held.
-            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard) {
+            // With nvlink=0 it still repairs a half-written map left by an earlier failed step.
+            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard, unsafe {
+                nv_rs_nvlink_enabled()
+            }) {
                 Ok(false) => {}
                 Ok(true) => unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) },
                 Err(status) => {

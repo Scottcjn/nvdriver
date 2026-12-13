@@ -2347,13 +2347,10 @@ pub(crate) unsafe fn activate_runtime(
             });
             ANY_CE_INVALIDATED =
                 node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
-        } else if node
-            .gpus
-            .facts(gpu_id)
-            .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
-        {
-            // A GPU parked while `Invalidated` reactivated without `nvlink_ready`: retry its
-            // live CE register snapshot immediately now that its engine is active again.
+        } else if node.gpus.invalidate_gv100_ce_from_earlier_runtime(gpu_id) {
+            // Reactivated without `nvlink_ready`: a GV100 map published by an earlier runtime,
+            // or one parked while `Invalidated`, is re-read from the live CE registers now that
+            // the engine is active again; a failed read keeps it `Invalidated` (#500).
             refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
