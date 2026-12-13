@@ -650,6 +650,69 @@ fn maxwell_va_spaces_are_40_bits_wide() {
     }
 }
 
+/// 0x801806 answers with the format of the named space's own GPU, not of the device the
+/// control is sent to: `gvaspaceGetVasInfo` takes its GPU from the space's `gpuMask`
+/// (`gpumgrGetDefaultPrimaryGpu`). A client with a GM107 and a GV100 device that names
+/// its GM107 space on the GV100 device gets the 40-bit version 1 geometry, and the
+/// GV100 device's own default space still gets 49 bits.
+#[test]
+fn va_caps_uses_the_named_spaces_gpu() {
+    let mut node = Box::new(Node::new());
+    // GPU 0 is a GM107 (GTX 750 Ti), GPU 1 a GV100 (Tesla V100).
+    let (gm107_gpu, gv100_gpu) = (
+        gsp_gpu(0, 0xb300, 0x1380, 0x1170_00a2),
+        gsp_gpu(1, 0xb400, 0x1db5, 0x1400_00a1),
+    );
+    node.gpus.add(gm107_gpu).unwrap();
+    node.gpus.add(gv100_gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(0, false, 3);
+    let client = root(&mut node, &who);
+    let device_on = |node: &mut Node, device_id: u32| {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&device_id.to_le_bytes());
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        let (status, device) = alloc_for_client(node, &who, client, client, CLASS_DEVICE, &params);
+        assert_eq!(status, 0, "device {device_id}");
+        device
+    };
+    let gm107 = device_on(&mut node, 0);
+    let gv100 = device_on(&mut node, 1);
+    let mut space_params = [0u8; super::vaspace::PARAMS_BYTES];
+    space_params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let (status, gm107_space) = alloc_for_client(
+        &mut node,
+        &who,
+        client,
+        gm107,
+        super::vaspace::CLASS_VASPACE,
+        &space_params,
+    );
+    assert_eq!(status, 0, "space on the GM107 device");
+    let va_bits = |node: &mut Node, device: u32, space: u32| {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        caps[164..168].copy_from_slice(&space.to_le_bytes());
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!((rc, word(&reply, 28)), (0, 0), "va caps");
+        word(&caps, 0)
+    };
+    assert_eq!(va_bits(&mut node, gm107, gm107_space), 40);
+    assert_eq!(va_bits(&mut node, gv100, gm107_space), 40);
+    assert_eq!(va_bits(&mut node, gv100, 0), 49);
+}
+
 /// Stock 580.178.04 on bare metal, four Tesla M10 dies and a Quadro K1200 (all GM107),
 /// 0x801806 asked by a small RM client (#1185): the device default space (`hVASpace` 0)
 /// and a new `FERMI_VASPACE_A` with `bigPageSize` 0 answer with 128 KiB big pages, 27

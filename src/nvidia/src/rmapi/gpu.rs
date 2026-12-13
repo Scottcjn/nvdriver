@@ -8079,34 +8079,35 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x801806 on a device: the space named by the handle at +164, or the device's own.
+    /// The format is that of the space's own GPU, as `gvaspaceGetVasInfo` takes it from the
+    /// primary GPU of the space's `gpuMask`, not from the device the control names.
     fn va_caps(&self, device: &Entry, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 164);
-        let format = self.mmu_format(device);
-        let space = if handle == 0 {
+        let (space, gpu_id) = if handle == 0 {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
             if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
-            self.default_space(device)
+            (self.default_space(device), device.gpu_id)
         } else {
             match self.classes.find(device.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,
                 Some(entry) if entry.kind != Kind::VaSpace => return status::INVALID_OBJECT_HANDLE,
-                Some(_) => match self.classes.space(device.client, handle) {
-                    Some(space) => space,
+                Some(entry) => match self.classes.space(device.client, handle) {
+                    Some(space) => (space, entry.gpu_id),
                     None => return status::INVALID_STATE,
                 },
             }
         };
-        vaspace::va_caps(&space, format, params)
+        vaspace::va_caps(&space, self.mmu_format(gpu_id), params)
     }
 
-    /// GMMU format of the chip a device is on.
-    fn mmu_format(&self, device: &Entry) -> MmuFormat {
+    /// GMMU format of the chip with this GPU id.
+    fn mmu_format(&self, gpu_id: u32) -> MmuFormat {
         self.gpus
-            .facts(device.gpu_id)
+            .facts(gpu_id)
             .map_or(MmuFormat::Ver2, GpuFacts::mmu_format)
     }
 
