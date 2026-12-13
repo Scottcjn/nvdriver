@@ -713,6 +713,59 @@ fn va_caps_uses_the_named_spaces_gpu() {
     assert_eq!(va_bits(&mut node, gv100, 0), 49);
 }
 
+/// A channel group names an address space of another GPU of the same client: the GV100
+/// device is refused the GM107 device's space with INVALID_STATE, so the channel never
+/// takes the GM107 space's 40-bit limit (#1185). A space of its own GPU passes the lookup.
+#[test]
+fn channel_group_refuses_a_space_of_another_gpu() {
+    let mut node = Box::new(Node::new());
+    let (gm107_gpu, gv100_gpu) = (
+        gsp_gpu(0, 0xb300, 0x1380, 0x1170_00a2),
+        gsp_gpu(1, 0xb400, 0x1db5, 0x1400_00a1),
+    );
+    node.gpus.add(gm107_gpu).unwrap();
+    node.gpus.add(gv100_gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let who = caller(0, false, 3);
+    let client = root(&mut node, &who);
+    let device_on = |node: &mut Node, device_id: u32| {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&device_id.to_le_bytes());
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        let (status, device) = alloc_for_client(node, &who, client, client, CLASS_DEVICE, &params);
+        assert_eq!(status, 0, "device {device_id}");
+        device
+    };
+    let gm107 = device_on(&mut node, 0);
+    let gv100 = device_on(&mut node, 1);
+    let space_on = |node: &mut Node, device: u32| {
+        let mut params = [0u8; super::vaspace::PARAMS_BYTES];
+        params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let (status, space) = alloc_for_client(
+            node,
+            &who,
+            client,
+            device,
+            super::vaspace::CLASS_VASPACE,
+            &params,
+        );
+        assert_eq!(status, 0, "space");
+        space
+    };
+    let gm107_space = space_on(&mut node, gm107);
+    let gv100_space = space_on(&mut node, gv100);
+    let group_with = |node: &mut Node, space: u32| {
+        let mut params = [0u8; 20];
+        params[8..12].copy_from_slice(&space.to_le_bytes());
+        alloc_for_client(node, &who, client, gv100, 0xa06c, &params).0
+    };
+    assert_eq!(group_with(&mut node, gm107_space), status::INVALID_STATE.0);
+    // Its own space passes the lookup and the group stops at the next step: this test GPU
+    // has no FIFO engine (`Engine::present` in `channel.rs`), NOT_SUPPORTED.
+    assert_eq!(group_with(&mut node, gv100_space), status::NOT_SUPPORTED.0);
+}
+
 /// Stock 580.178.04 on bare metal, four Tesla M10 dies and a Quadro K1200 (all GM107),
 /// 0x801806 asked by a small RM client (#1185): the device default space (`hVASpace` 0)
 /// and a new `FERMI_VASPACE_A` with `bigPageSize` 0 answer with 128 KiB big pages, 27

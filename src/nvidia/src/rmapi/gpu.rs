@@ -7729,6 +7729,18 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         if entry.kind != Kind::VaSpace {
             return Err(status::INVALID_OBJECT_HANDLE);
         }
+        // A space of another GPU of the client is refused. Stock's lookup
+        // (`vaspaceGetByHandleOrDeviceDefault`) does not compare GPUs; the first per-GPU
+        // read of the space (`gvaspaceGetGpuState`) asserts for a GPU outside its
+        // `gpuMask` and returns NULL, which `gvaspaceGetPageDirBase` then dereferences
+        // for a space that is not externally owned. INVALID_STATE is the status
+        // `kctxshareInitCommon` gives a space with no page directory for the GPU.
+        if self
+            .device
+            .is_some_and(|device| device.gpu_id != entry.gpu_id)
+        {
+            return Err(status::INVALID_STATE);
+        }
         let entry = self
             .spaces
             .iter()
