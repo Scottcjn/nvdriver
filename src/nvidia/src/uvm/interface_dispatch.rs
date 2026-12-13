@@ -2023,8 +2023,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// [`gv100_ce_caps`] (what `CE_GET_ALL_CAPS` answers) and the PCE masks from [`pce_mask_for_lce`](crate::rmapi::providers::kernel_ce::CeMapping::pce_mask_for_lce), the
     /// functions behind those RM controls, so UVM is offered exactly the engines the
     /// installed map backs (record 0 backs LCE 0..3 only, #500). While the map is
-    /// invalidated the RM controls answer `INVALID_STATE`, and so does this. Any other chip,
-    /// or a GV100 whose map was never read, keeps [`Self::query_copy_engines_caps_into`].
+    /// invalidated the RM controls answer `INVALID_STATE`, and so does this; a map the load
+    /// could not read gets `NOT_SUPPORTED`, as `CE_GET_ALL_CAPS` gives for it. Any other
+    /// chip, or a GV100 whose load has not run, keeps [`Self::query_copy_engines_caps_into`].
     pub fn query_copy_engines_caps_with_rm_into(
         &self,
         device: u64,
@@ -2034,13 +2035,20 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let (gpu, mapping) = match rm {
             Some(gpu) if gpu.is_gv100() => match gpu.ce {
                 CeState::Loaded(mapping) => (gpu, mapping),
-                CeState::Invalidated => {
+                // Refused with the status the RM's CE_GET_ALL_CAPS gives for the same state:
+                // INVALID_STATE for a map a refresh could not confirm, NOT_SUPPORTED for one
+                // the load could not read (GV100 has no `CeMapping::default_for_arch`).
+                CeState::Invalidated | CeState::Unknown => {
                     if let Err(st) = self.device_gpu(device) {
                         return st;
                     }
-                    return status::INVALID_STATE;
+                    return if gpu.ce == CeState::Invalidated {
+                        status::INVALID_STATE
+                    } else {
+                        NV_ERR_NOT_SUPPORTED
+                    };
                 }
-                CeState::NotLoaded | CeState::Unknown => {
+                CeState::NotLoaded => {
                     return self.query_copy_engines_caps_into(device, caps);
                 }
             },
@@ -4441,6 +4449,13 @@ mod tests {
         let mut invalid = facts(GV100_TOPO_BRINGUP_IDX, 0);
         invalid.ce = CeState::Invalidated;
         assert_eq!(query(Some(&invalid)).0, status::INVALID_STATE);
+
+        // A load whose PCE-LCE words could not be read: no default map exists for GV100, so
+        // the RM's CE_GET_ALL_CAPS answers NOT_SUPPORTED, and so does this. The family table
+        // would offer LCE 4..8 that the installed map may not back.
+        let mut unread = facts(GV100_TOPO_BRINGUP_IDX, 0);
+        unread.ce = CeState::Unknown;
+        assert_eq!(query(Some(&unread)).0, NV_ERR_NOT_SUPPORTED);
 
         // No map read yet, no facts, or another chip: the family reply as before.
         let family = reg.query_copy_engines_caps(dev).unwrap();
