@@ -687,8 +687,9 @@ impl Transport {
                 ..pending
             });
             let copied = Self::copy_reply(io, &pending, flags, reply);
-            self.retire(io, pending.slot)?;
-            copied?;
+            let retired = self.retire(io, pending.slot);
+            // The copy failed first, so its status is the one to report.
+            copied.and(retired)?;
         }
     }
 

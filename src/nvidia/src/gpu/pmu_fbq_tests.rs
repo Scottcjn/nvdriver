@@ -25,6 +25,9 @@ struct Model {
     trailing: u32,
     /// Fails the copy of a reply out of its command element.
     fail_reply_copy: bool,
+    /// With `fail_reply_copy`, also fails every queue-head read after it.
+    fail_head_after_copy: bool,
+    reply_copy_failed: bool,
 }
 
 impl Model {
@@ -39,6 +42,8 @@ impl Model {
             reply_sequence: None,
             trailing: 0,
             fail_reply_copy: false,
+            fail_head_after_copy: false,
+            reply_copy_failed: false,
         }
     }
 
@@ -89,6 +94,9 @@ impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_head_after_copy && self.reply_copy_failed && offset == LPQ_HEAD {
+            return Err(NvStatus(0x999));
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -110,6 +118,7 @@ impl Io for Model {
             out.len()
         ));
         if self.fail_reply_copy && offset < MSGQ_OFFSET {
+            self.reply_copy_failed = true;
             return Err(NvStatus(0x40));
         }
         out.copy_from_slice(&self.surface[offset as usize..offset as usize + out.len()]);
@@ -1116,6 +1125,22 @@ fn a_reply_whose_copy_fails_still_frees_the_request() {
     );
     let free = transport.elements[Queue::Low as usize];
     assert_eq!((free.in_use, free.tail), (0, 2));
+}
+
+/// When giving the slot back fails too, the caller still gets the status of
+/// the copy, which failed first.
+#[test]
+fn a_failed_reply_copy_is_reported_over_a_failed_retirement() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.fail_reply_copy = true;
+    model.fail_head_after_copy = true;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
+    assert!(model.reply_copy_failed);
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
 }
 
 /// A provider failure inside the wait is an `Err` exit after the doorbell: the
