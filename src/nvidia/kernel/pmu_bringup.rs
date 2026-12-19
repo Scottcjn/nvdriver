@@ -3074,6 +3074,9 @@ fn run_runtime_engines(
                                                 &mut tick_aux.live_volt_uv,
                                             ) {
                                                 tick_aux.wake_fallback_cap = u16::MAX;
+                                                // Also raise the fabric clocks again when the
+                                                // GPC clock is already the requested one.
+                                                p0_state.boost_dirty = true;
                                             }
                                         }
                                         let new_req_gpc = if volt_raised && p0_state.pmu_volt_loaded {
@@ -3184,19 +3187,32 @@ fn run_runtime_engines(
                                                         ok,
                                                         transport_has_failed(parts_ptr),
                                                     );
-                                                    if margin_uv.is_some_and(|margin_uv| {
-                                                        wake_pwm_fallback_cap(regs, boot_volt_cap, margin_uv)
-                                                            .is_none_or(|hw_cap| ndiv > hw_cap)
-                                                    }) {
-                                                        retune_failed = true;
-                                                        return None;
+                                                    if let Some(margin_uv) = margin_uv {
+                                                        match wake_pwm_fallback_cap(regs, boot_volt_cap, margin_uv) {
+                                                            Some(hw_cap) if ndiv <= hw_cap => {
+                                                                // Keeps P8 fabric clocks, here and
+                                                                // in later writes, until the PMU
+                                                                // confirms the voltage.
+                                                                if hw_cap <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+                                                                    tick_aux.wake_fallback_cap =
+                                                                        tick_aux.wake_fallback_cap.min(hw_cap);
+                                                                }
+                                                            }
+                                                            _ => {
+                                                                retune_failed = true;
+                                                                return None;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 let was_p0_touched = p0_state.touched;
                                                 p0_state.touched = true;
-                                                match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_capped(
                                                     regs,
                                                     ndiv,
+                                                    nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
+                                                        tick_aux.wake_fallback_cap,
+                                                    ),
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -4424,7 +4440,9 @@ fn run_runtime_engines(
                                                     // samples and targets above that ceiling.
                                                     // A PMU that only did not answer is bounded the
                                                     // same way for this step (with the margin of its
-                                                    // unanswered request), but leaves no lasting cap.
+                                                    // unanswered request). That leaves a lasting cap only
+                                                    // at 555 MHz, where the fabric clocks have to stay at
+                                                    // P8 until the PMU confirms the voltage.
                                                     #[cfg(not(nv_rs_edu_guest))]
                                                     if let Some(margin_uv) =
                                                         nv_rs_core::gpu::gv100_p0_boost::unconfirmed_rail_margin_uv(
@@ -4441,7 +4459,10 @@ fn run_runtime_engines(
                                                                 let cap = tick_aux
                                                                     .wake_fallback_cap
                                                                     .min(hw_cap);
-                                                                if transport_has_failed(parts_ptr) {
+                                                                if transport_has_failed(parts_ptr)
+                                                                    || (eff_pl_gpc <= cap
+                                                                        && cap <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+                                                                {
                                                                     tick_aux.wake_fallback_cap = cap;
                                                                 }
                                                                 eff_pl_gpc <= cap
@@ -4467,9 +4488,12 @@ fn run_runtime_engines(
                                                 {
                                                     tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
-                                                match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_capped(
                                                     regs,
                                                     boost_target,
+                                                    nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
+                                                        tick_aux.wake_fallback_cap,
+                                                    ),
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
