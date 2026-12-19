@@ -862,6 +862,13 @@ impl Ga10xGsp {
         st == 0 && v != u32::MAX && v & 0x8000_0000 != 0
     }
 
+    /// `CPUCTL.HALTED` of the falcon at `b`. A failed BAR0 read or an all-ones word (a GPU off the bus) does not
+    /// confirm a halt: the falcon may still read its image.
+    fn flcn_halted(&self, b: u32) -> bool {
+        let v = self.frd(b, 0x100);
+        v != u32::MAX && v & 0x10 != 0
+    }
+
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
         self.mask(b + o, m, v);
     }
@@ -1039,7 +1046,7 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -1238,7 +1245,7 @@ impl Ga10xGsp {
         }
         self.fwr(b, 0x104, u.boot_addr);
         self.fwr(b, 0x100, 2);
-        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[name],
@@ -3458,7 +3465,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
-                    if !poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0) {
+                    if !poll_sleep(2_000_000, || self.flcn_halted(GSP)) {
                         return Err(ETIMEDOUT);
                     }
                     counts[3] += 1;
@@ -4950,7 +4957,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
+        if poll_sleep(GPU_TIMEOUT_US, || g.flcn_halted(GSP)) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
