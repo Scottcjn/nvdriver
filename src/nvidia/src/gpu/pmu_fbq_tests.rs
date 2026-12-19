@@ -981,7 +981,7 @@ fn leave_unanswered(model: &mut Model, transport: &mut Transport, queue: Queue, 
 }
 
 /// `_nv013395rm`: head + 1 at the tail is a full queue. Fifteen commands the
-/// PMU has not answered fill it; the sixteenth waits at line 0x203, gets the
+/// PMU has not answered fill it; the sixteenth waits at line 0x4ea, gets the
 /// 0x65 and publishes nothing: no element is written, the head stays, and
 /// its sequence and command memory are given back.
 #[test]
@@ -1005,7 +1005,7 @@ fn a_full_queue_never_overwrites_an_unanswered_command() {
         );
         assert_eq!(
             model.trace.join(" "),
-            "ts:0:0 r:10a804:f r:10a804:f r:10a804:f irq tc:203:0 irq tc:203:65 irq"
+            "ts:0:0 r:10a804:f r:10a804:f r:10a804:f irq tc:4ea:0 irq tc:4ea:65 irq"
         );
         assert_eq!(command_free(&transport), free);
         assert_eq!(transport.cancelled_mask, cancelled);
@@ -1036,6 +1036,34 @@ fn a_late_reply_lets_a_command_waiting_on_a_full_queue_through() {
     model.checks = vec![0x65];
     assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
     assert!(!transport.last_execute_published());
+}
+
+/// `_nv052001rm`: a request that finds the command memory taken by unanswered
+/// commands polls for their late replies (line 0xc3) instead of being refused
+/// unseen, so a PMU that answers again is usable again without a teardown.
+#[test]
+fn a_late_reply_frees_command_memory_for_a_waiting_request() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    leave_unanswered(&mut model, &mut transport, Queue::Low, before / 0x40);
+    assert_eq!(command_free(&transport), 0);
+    let head = model.registers[&LPQ_HEAD];
+
+    let mut rpc = hshub_update();
+    model.trace.clear();
+    model.checks = vec![0, 0x65];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+    assert_eq!(model.trace.join(" "), "ts:0:0 irq tc:c3:0 irq tc:c3:65 irq");
+    assert_eq!(model.registers[&LPQ_HEAD], head);
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.registers[&LPQ_HEAD], head + 1);
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), 0x40);
 }
 
 /// `_nv013390rm` moves the tail past free elements only: a reply out of
@@ -1322,8 +1350,8 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 }
 
 /// After the queue-head store the PMU may own the command memory: a failure
-/// from there on releases nothing, and a request for the whole heap is
-/// refused until the reply arrives.
+/// from there on releases nothing, and a request for the whole heap waits for
+/// the reply until its own timeout.
 #[test]
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
@@ -1341,9 +1369,10 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let mut model = broken.0;
     let mut whole = hshub_update();
     let scratch = before as usize - whole.len() - 0x17;
+    model.checks = vec![0x65];
     assert_eq!(
         transport.execute_with_scratch(&mut model, Queue::Low, &mut whole, scratch),
-        Err(NOT_SUPPORTED)
+        Ok(TIMEOUT)
     );
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before - 0x40);

@@ -30,8 +30,8 @@
 //!
 //! Not reproduced, and refused when met: a reply for an unknown sequence, a
 //! message with unit 0 or with a length the original never gets past (it
-//! reads the same element again without end), command memory that is not
-//! immediately available, and the callback form of a request.  A reply wait
+//! reads the same element again without end), and the callback form of a
+//! request.  A reply wait
 //! of 0x65 cancels that sequence (`_nv028625rm`) and keeps its command
 //! memory; a later request is a new sequence, and a late reply for the
 //! cancelled one retires the slot without copying to the expired waiter.
@@ -43,7 +43,9 @@
 //! free element, and the post refuses to publish while head + 1 is the tail
 //! (_nv013395rm).  A cancelled command therefore keeps its element too.  On a
 //! full queue the post waits with the request's own timeout (_nv052635rm at
-//! line 0x203); on expiry nothing was published and the status is 0x65.
+//! line 0x4ea); on expiry nothing was published and the status is 0x65.  It
+//! waits the same way for command memory that unanswered commands still hold
+//! (_nv052001rm, line 0xc3).
 //! The outer `Err` is a provider failure or one of these refusals; the inner
 //! status is what the original returns.
 use super::{
@@ -80,8 +82,10 @@ pub const REQUEST_OFFSET: u32 = 0x14;
 pub const REQUEST_BYTES_LIMIT: usize = 0x7f0;
 pub const SEQUENCES: u8 = 64;
 pub const REPLY_CHECK_LINE: u32 = 0x3d7;
-/// The post's wait for a free command element (_nv028630rm).
-pub const QUEUE_CHECK_LINE: u32 = 0x203;
+/// The post's wait for a free command element (_nv052441rm -> _nv055424rm).
+pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
+/// The post's wait for command memory (_nv052001rm -> _nv055426rm).
+pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 /// Preset of the request's status word.
 pub const STATUS_PRESET: u8 = 0x1b;
 
@@ -837,10 +841,24 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
-        let reserved = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => offset,
-            _ => return Err(NOT_SUPPORTED),
+        let mut allocation = self.allocate_command(heap_bytes)?;
+        if allocation == Allocation::Pending {
+            // Unanswered commands hold the memory. Only a message pass can
+            // take their late replies, so refusing here without one would
+            // refuse every later request too, even from a PMU that answers.
+            let waited = self.poll(io, MEMORY_CHECK_LINE, request, &mut timeout, |transport| {
+                transport
+                    .memory
+                    .as_ref()
+                    .is_some_and(|memory| memory.largest_free_bytes() as usize >= heap_bytes)
+            })?;
+            if waited != NvStatus::OK {
+                return Ok(TIMEOUT);
+            }
+            allocation = self.allocate_command(heap_bytes)?;
+        }
+        let Allocation::Allocated { offset: reserved } = allocation else {
+            return Err(NOT_SUPPORTED);
         };
         self.last_sequence = sequence;
         // Until the queue-head store the PMU cannot see the command, and no
@@ -865,7 +883,7 @@ impl Transport {
                     let _ = memory.release(reserved);
                 }
                 // No element came free within the request's timeout: the
-                // original returns that 0x65 (0xa072e0) after giving back
+                // original returns that 0x65 (0xa06c51) after giving back
                 // the memory and the sequence.
                 return unpublished.map(|_| TIMEOUT);
             }
@@ -947,6 +965,11 @@ impl Transport {
             index,
             heap_offset,
         }))
+    }
+
+    fn allocate_command(&mut self, bytes: usize) -> Result<Allocation, NvStatus> {
+        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        Ok(memory.allocate(bytes as u16))
     }
 
     fn sequence_in_use(&self, sequence: u8) -> bool {
